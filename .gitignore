@@ -40,3 +40,9 @@ venv/
 
 # Agent state: dev/memory.md (short index), notes and log. Local only.
 dev/
+
+# Coding-agent files are local only and never committed: instructions, rules,
+# skills, settings, authorship hooks (core.hooksPath=.githooks) and agent state
+# (dev/: memory.md index, log.md, topic notes).
+CLAUDE.local.md
+.agent/
