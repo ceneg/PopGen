@@ -2,6 +2,7 @@
 
 import functools
 import itertools
+from typing import NamedTuple
 
 import numpy as np
 from Bio.Data import CodonTable
@@ -244,6 +245,181 @@ def calculate_pairwise_dnds(seq1, seq2, genetic_code=1):
     pN = N_diff / N_sites if N_sites > 0 else 0.0
     pS = S_diff / S_sites if S_sites > 0 else 0.0
 
+    return pN, pS, N_diff, S_diff, N_sites, S_sites
+
+
+# Exact integer units: per-codon site counts are sums of k/1, k/2 or k/3 over
+# three positions (multiples of 1/6), so the pair average (s1 + s2) / 2 is a
+# multiple of 1/12. Differences average integer path sums over 1-6 valid
+# pathways, so they are multiples of 1/lcm(1..6) = 1/60.
+SITE_UNIT = 6
+PAIR_SITE_UNIT = 2 * SITE_UNIT
+DIFF_UNIT = 60
+
+
+class RefTotals(NamedTuple):
+    """
+    Reference site counts of one coding sequence (see ``reference_totals``).
+
+    Attributes:
+        codons: Reference codons (uppercase; the trailing partial codon dropped).
+        sites: Per codon (S, N) sites in units of 1/``SITE_UNIT``, or None for a
+            codon that never counts (stop or not A/C/G/T in the reference).
+        s_total, n_total: Gene totals of S and N sites when every codon equals
+            the reference, in units of 1/``PAIR_SITE_UNIT``.
+        genetic_code: NCBI genetic code id.
+        s_terms, n_terms: Per codon float sites (0.0 if excluded), and
+        s_prefix, n_prefix: their sequential running sums, for the
+            ``exact=False`` mode of ``pairwise_counts_from_changes``.
+    """
+
+    codons: tuple
+    sites: tuple
+    s_total: int
+    n_total: int
+    genetic_code: int
+    s_terms: np.ndarray
+    n_terms: np.ndarray
+    s_prefix: np.ndarray
+    n_prefix: np.ndarray
+
+
+@functools.lru_cache(maxsize=None)
+def _site_units(codon, genetic_code):
+    """(S, N) sites of a sense codon in units of 1/SITE_UNIT, None otherwise."""
+    if not VALID_BASES.issuperset(codon):
+        return None
+    if codon not in get_codon_table(genetic_code).forward_table:
+        return None  # stop codon
+    s, n = _site_counts(codon, genetic_code)
+    return round(s * SITE_UNIT), round(n * SITE_UNIT)
+
+
+@functools.lru_cache(maxsize=None)
+def _difference_units(codon1, codon2, genetic_code):
+    """(Sd, Nd) of two sense codons in units of 1/DIFF_UNIT, None if uncountable."""
+    diff = _difference_counts(codon1, codon2, genetic_code)
+    if diff is None:
+        return None
+    return round(diff[0] * DIFF_UNIT), round(diff[1] * DIFF_UNIT)
+
+
+def reference_totals(ref_seq, genetic_code=1):
+    """
+    Per-codon reference site counts and their gene totals, the part of
+    ``calculate_pairwise_dnds`` shared by every sample compared with
+    ``ref_seq``. Codons that are stop codons or contain anything other than
+    A/C/G/T in the reference are excluded, as there.
+
+    Returns:
+        RefTotals.
+    """
+    ref_seq = ref_seq.upper()
+    n_codons = len(ref_seq) // 3
+    codons = tuple(ref_seq[3 * i : 3 * i + 3] for i in range(n_codons))
+    sites = tuple(_site_units(c, genetic_code) for c in codons)
+    s_total = sum(2 * x[0] for x in sites if x is not None)
+    n_total = sum(2 * x[1] for x in sites if x is not None)
+    floats = [_site_counts(c, genetic_code) if x is not None else (0.0, 0.0)
+              for c, x in zip(codons, sites)]
+    s_terms = np.array([f[0] for f in floats], dtype=float)
+    n_terms = np.array([f[1] for f in floats], dtype=float)
+    # np.cumsum adds strictly left to right, like calculate_pairwise_dnds
+    return RefTotals(codons, sites, s_total, n_total, genetic_code,
+                     s_terms, n_terms, np.cumsum(s_terms), np.cumsum(n_terms))
+
+
+def _sequential_total(terms, prefix, new_terms):
+    """
+    Left-to-right float sum of ``terms`` with ``new_terms`` ({index: value})
+    substituted: the prefix before the first substitution is reused.
+    """
+    if len(terms) == 0:
+        return 0.0
+    if not new_terms:
+        return float(prefix[-1])
+    i0 = min(new_terms)
+    tail = terms[i0:].copy()
+    for i, value in new_terms.items():
+        tail[i - i0] = value
+    start = prefix[i0 - 1] if i0 > 0 else 0.0
+    return float(np.cumsum(np.concatenate(([start], tail)))[-1])
+
+
+def pairwise_counts_from_changes(ref_codons, ref_totals, changed, exact=True):
+    """
+    ``calculate_pairwise_dnds(reference, sample)`` from only the codons where
+    the sample differs from the reference.
+
+    With ``exact=True`` counts are accumulated exactly in integers (sites in
+    units of 1/12, differences in units of 1/60) and divided once at the end,
+    so the result does not depend on codon order and every count is correctly
+    rounded. With ``exact=False`` the float sums are formed in the same order
+    as ``calculate_pairwise_dnds`` and are bit-for-bit identical to it (sites
+    cost one vectorised running sum from the first changed codon).
+
+    Args:
+        ref_codons: Reference codons (``ref_totals.codons``).
+        ref_totals: ``reference_totals`` of the reference.
+        changed: {codon index: sample codon}. A codon with N (or any other
+            non-A/C/G/T character) or a stop codon only removes the reference
+            codon's sites; indices past the last complete codon are ignored.
+        exact: Exact integer accumulation (True) or the legacy float order.
+
+    Returns:
+        tuple: (pN, pS, N_diff, S_diff, N_sites, S_sites), as
+        ``calculate_pairwise_dnds``.
+    """
+    code = ref_totals.genetic_code
+    sites = ref_totals.sites
+    n_codons = len(ref_codons)
+    s12, n12 = ref_totals.s_total, ref_totals.n_total
+    sd60 = nd60 = 0
+    new_s, new_n = {}, {}  # float site terms of changed codons (exact=False)
+    sd_f = nd_f = 0.0
+    for i in sorted(changed):
+        if not 0 <= i < n_codons:
+            continue
+        ref_sites = sites[i]
+        if ref_sites is None:
+            continue  # never counted
+        codon1 = ref_codons[i]
+        codon2 = changed[i].upper()
+        if codon2 == codon1:
+            continue
+        s12 -= 2 * ref_sites[0]
+        n12 -= 2 * ref_sites[1]
+        new_s[i] = new_n[i] = 0.0
+        sample_sites = _site_units(codon2, code)
+        if sample_sites is None:
+            continue  # N, other non-ACGT, or stop codon in the sample
+        diff = _difference_units(codon1, codon2, code)
+        if diff is None:
+            continue  # every pathway passes through a stop codon
+        s12 += ref_sites[0] + sample_sites[0]
+        n12 += ref_sites[1] + sample_sites[1]
+        sd60 += diff[0]
+        nd60 += diff[1]
+        if not exact:
+            s1, n1 = _site_counts(codon1, code)
+            s2, n2 = _site_counts(codon2, code)
+            new_s[i] = (s1 + s2) / 2
+            new_n[i] = (n1 + n2) / 2
+            sd, nd = _difference_counts(codon1, codon2, code)
+            sd_f += sd
+            nd_f += nd
+
+    if exact:
+        S_sites = s12 / PAIR_SITE_UNIT
+        N_sites = n12 / PAIR_SITE_UNIT
+        S_diff = sd60 / DIFF_UNIT
+        N_diff = nd60 / DIFF_UNIT
+    else:
+        S_sites = _sequential_total(ref_totals.s_terms, ref_totals.s_prefix, new_s)
+        N_sites = _sequential_total(ref_totals.n_terms, ref_totals.n_prefix, new_n)
+        S_diff, N_diff = sd_f, nd_f
+    pN = N_diff / N_sites if N_sites > 0 else 0.0
+    pS = S_diff / S_sites if S_sites > 0 else 0.0
     return pN, pS, N_diff, S_diff, N_sites, S_sites
 
 

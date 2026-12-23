@@ -23,7 +23,12 @@ import pandas as pd
 from Bio import Phylo, SeqIO
 from Bio.Seq import Seq
 
-from popgen.dnds import calculate_pairwise_dnds, dnds_ratio, jukes_cantor
+from popgen.dnds import (
+    dnds_ratio,
+    jukes_cantor,
+    pairwise_counts_from_changes,
+    reference_totals,
+)
 from popgen.cli import add_out_argument, positive_int
 from popgen.genotypes import contig_rows, haploid_alleles
 from popgen.io import ensure_output_dirs, read_vcf, safe_name, write_table
@@ -39,6 +44,8 @@ RESULT_COLUMNS = ["gene", "strain", "dN", "dS", "dN/dS", "pN", "pS",
                   "N_diff", "S_diff", "N_sites", "S_sites"]
 # Failed genes listed one by one in the log
 MAX_LISTED_FAILURES = 20
+# Exact integer accumulation of dN/dS counts (see process_gene)
+EXACT_COUNTS = False
 
 
 def first_names(names, n: int = 3) -> str:
@@ -246,12 +253,85 @@ def init_worker(ref_genome, variants_by_chrom, samples) -> None:
     worker_samples = samples
 
 
+def gene_snps(ref_seq: str, cds_list: list[dict], variants: dict | None) -> tuple:
+    """
+    Concatenated reference CDS of one gene and the SNPs inside it.
+
+    Args:
+        ref_seq: Uppercase contig sequence.
+        cds_list: CDS dicts of the gene, sorted by start.
+        variants: The contig's entry from ``reconstruct_genomes_from_vcf`` or None.
+
+    Returns:
+        tuple: (full_ref, cds_pos, gt, alleles): the CDS concatenated in
+        genomic order (no phase trim, not reverse-complemented); each SNP's
+        position in full_ref; its (n_hits, n_samples) allele indices; its
+        (n_hits, n_alleles) REF + ALT bases. The last three are None without
+        SNPs.
+    """
+    if len({(c["chrom"], c["strand"]) for c in cds_list}) > 1:
+        raise ValueError("CDS features on more than one contig or strand")
+    for c in cds_list:
+        if not 0 <= c["start"] < c["end"] <= len(ref_seq):
+            raise ValueError(f"CDS {c['start'] + 1}..{c['end']} outside contig "
+                             f"{c['chrom']} (length {len(ref_seq)})")
+    full_ref = "".join(ref_seq[c["start"] : c["end"]] for c in cds_list)
+    if variants is None:
+        return full_ref, None, None, None
+
+    v_pos = variants["pos"]
+    s_idx = np.searchsorted(v_pos, cds_list[0]["start"])
+    e_idx = np.searchsorted(v_pos, max(c["end"] for c in cds_list))
+    if s_idx >= e_idx:
+        return full_ref, None, None, None
+    # Map genomic positions of SNPs inside a CDS to positions in full_ref (a
+    # SNP in two overlapping CDS, e.g. at a programmed frameshift, is in both)
+    rel = np.arange(s_idx, e_idx)
+    offset = 0
+    hits, cds_pos = [], []
+    for cds in cds_list:
+        start, end = cds["start"], cds["end"]
+        inside = rel[(v_pos[rel] >= start) & (v_pos[rel] < end)]
+        hits.append(inside)
+        cds_pos.append(v_pos[inside] - start + offset)
+        offset += end - start
+    hits = np.concatenate(hits)
+    if not len(hits):
+        return full_ref, None, None, None
+    return (full_ref, np.concatenate(cds_pos), variants["gt"][hits],
+            variants["alleles"][hits])
+
+
+def cds_orientation(cds_list: list[dict]) -> tuple[bool, int]:
+    """(minus strand?, phase of the 5' CDS) of one gene."""
+    minus = cds_list[0]["strand"] == "-"
+    return minus, cds_list[-1]["phase"] if minus else cds_list[0]["phase"]
+
+
+def trim_and_orient(x: str, minus: bool, phase: int) -> str:
+    """Drop the leading partial codon (5' phase), then orient 5'->3'."""
+    if minus:
+        return str(Seq(x[: len(x) - phase]).reverse_complement())
+    return x[phase:]
+
+
+def called_base(gi, alleles, k: int) -> str:
+    """Base of SNP ``k`` for allele index ``gi[k]``; N if missing or unknown."""
+    a = gi[k]
+    if a < 0 or a >= alleles.shape[1] or not alleles[k, a]:
+        return "N"
+    return alleles[k, a]
+
+
 def build_gene_sequences(
     ref_seq: str, cds_list: list[dict], variants: dict | None, n_samples: int
 ) -> tuple[str, list[str]]:
     """
     Build the reference and per-sample coding sequences of one gene, in
     5'->3' orientation and starting at the first complete codon (GFF phase).
+
+    ``process_gene`` uses ``gene_codon_changes`` instead, which yields only the
+    codons that differ.
 
     Args:
         ref_seq: Uppercase contig sequence.
@@ -263,60 +343,86 @@ def build_gene_sequences(
         tuple: (reference CDS string, list of sample CDS strings). Missing
         calls become N, which removes that codon from the comparison.
     """
-    if len({(c["chrom"], c["strand"]) for c in cds_list}) > 1:
-        raise ValueError("CDS features on more than one contig or strand")
-    for c in cds_list:
-        if not 0 <= c["start"] < c["end"] <= len(ref_seq):
-            raise ValueError(f"CDS {c['start'] + 1}..{c['end']} outside contig "
-                             f"{c['chrom']} (length {len(ref_seq)})")
-    full_ref = "".join(ref_seq[c["start"] : c["end"]] for c in cds_list)
+    full_ref, cds_pos, g, alleles = gene_snps(ref_seq, cds_list, variants)
     sample_seqs = [full_ref] * n_samples
+    if cds_pos is not None:
+        for samp_idx in range(n_samples):
+            gi = g[:, samp_idx]
+            changed = gi != 0
+            if not changed.any():
+                continue
+            seq_list = list(full_ref)
+            for k in np.flatnonzero(changed):
+                seq_list[cds_pos[k]] = called_base(gi, alleles, k)
+            sample_seqs[samp_idx] = "".join(seq_list)
 
-    if variants is not None:
-        v_pos = variants["pos"]
-        s_idx = np.searchsorted(v_pos, cds_list[0]["start"])
-        e_idx = np.searchsorted(v_pos, max(c["end"] for c in cds_list))
-        if s_idx < e_idx:
-            # Map genomic positions of SNPs inside a CDS to positions in full_ref
-            offset = 0
-            hits, cds_pos = [], []
-            for cds in cds_list:
-                start, end = cds["start"], cds["end"]
-                rel = np.arange(s_idx, e_idx)
-                inside = rel[(v_pos[rel] >= start) & (v_pos[rel] < end)]
-                hits.extend(inside)
-                cds_pos.extend(v_pos[inside] - start + offset)
-                offset += end - start
+    minus, phase = cds_orientation(cds_list)
+    ref_out = trim_and_orient(full_ref, minus, phase)
+    return ref_out, [ref_out if x is full_ref else trim_and_orient(x, minus, phase)
+                     for x in sample_seqs]
 
-            if hits:
-                hits = np.asarray(hits)
-                g = variants["gt"][hits]  # (n_hits, n_samples)
-                alleles = variants["alleles"][hits]
-                for samp_idx in range(n_samples):
-                    gi = g[:, samp_idx]
-                    changed = gi != 0
-                    if not changed.any():
-                        continue
-                    seq_list = list(full_ref)
-                    for k in np.flatnonzero(changed):
-                        a = gi[k]
-                        if a < 0 or a >= alleles.shape[1] or not alleles[k, a]:
-                            seq_list[cds_pos[k]] = "N"
-                        else:
-                            seq_list[cds_pos[k]] = alleles[k, a]
-                    sample_seqs[samp_idx] = "".join(seq_list)
 
-    # Drop the leading partial codon (phase of the 5' CDS), then orient 5'->3'
-    minus = cds_list[0]["strand"] == "-"
-    phase = cds_list[-1]["phase"] if minus else cds_list[0]["phase"]
+COMPLEMENT = str.maketrans("ACGTacgt", "TGCAtgca")
 
-    def trim(x):
-        if minus:
-            return str(Seq(x[: len(x) - phase]).reverse_complement())
-        return x[phase:]
 
-    ref_out = trim(full_ref)
-    return ref_out, [ref_out if x is full_ref else trim(x) for x in sample_seqs]
+def gene_codon_changes(
+    ref_seq: str, cds_list: list[dict], variants: dict | None, n_samples: int
+) -> tuple[str, list[tuple]]:
+    """
+    The reference coding sequence of one gene (as ``build_gene_sequences``)
+    and, per sample, only the codons that differ from it.
+
+    SNP positions are mapped once per gene to (codon index, position in the
+    codon) of the trimmed, 5'->3' sequence; SNPs in the dropped leading
+    partial codon or the trailing partial codon are discarded.
+
+    Returns:
+        tuple: (reference CDS string, list with one tuple per sample of
+        sorted (codon index, sample codon) pairs). Missing calls put N in
+        their codon. Equal tuples mean equal sample sequences.
+    """
+    full_ref, cds_pos, g, alleles = gene_snps(ref_seq, cds_list, variants)
+    minus, phase = cds_orientation(cds_list)
+    ref_out = trim_and_orient(full_ref, minus, phase)
+    no_change = ()
+    if cds_pos is None:
+        return ref_out, [no_change] * n_samples
+
+    # Position in the trimmed, oriented sequence
+    if minus:
+        t = (len(full_ref) - phase - 1) - cds_pos
+    else:
+        t = cds_pos - phase
+    n_codons = len(ref_out) // 3
+    keep = (t >= 0) & (t < 3 * n_codons)
+    if not keep.any():
+        return ref_out, [no_change] * n_samples
+    t = t[keep]
+    g = g[keep]
+    alleles = np.char.upper(alleles[keep])
+    codon_idx = (t // 3).tolist()
+    within = (t % 3).tolist()
+
+    changes = []
+    for samp_idx in range(n_samples):
+        gi = g[:, samp_idx]
+        ks = np.flatnonzero(gi != 0)
+        if not len(ks):
+            changes.append(no_change)
+            continue
+        codons = {}
+        for k in ks.tolist():
+            base = called_base(gi, alleles, k)
+            if minus:
+                base = base.translate(COMPLEMENT)
+            ci = codon_idx[k]
+            codon = codons.get(ci)
+            if codon is None:
+                codon = list(ref_out[3 * ci : 3 * ci + 3])
+                codons[ci] = codon
+            codon[within[k]] = base
+        changes.append(tuple(sorted((ci, "".join(c)) for ci, c in codons.items())))
+    return ref_out, changes
 
 
 def process_gene(item: tuple[str, list[dict]]) -> tuple[list[dict], str | None]:
@@ -336,18 +442,23 @@ def process_gene(item: tuple[str, list[dict]]) -> tuple[list[dict], str | None]:
         return [], None
 
     try:
-        r_seq, s_seqs = build_gene_sequences(
+        r_seq, s_changes = gene_codon_changes(
             worker_ref_genome[chrom],
             cds_list,
             worker_variants.get(chrom),
             len(worker_samples),
         )
+        ref = reference_totals(r_seq)
         results = []
-        cache = {}
-        for sample, s_seq in zip(worker_samples, s_seqs):
-            if s_seq not in cache:
-                cache[s_seq] = calculate_pairwise_dnds(r_seq, s_seq)
-            pN, pS, n_diff, s_diff, n_sites, s_sites = cache[s_seq]
+        cache = {}  # keyed on the tuple of changed codons
+        for sample, changes in zip(worker_samples, s_changes):
+            if changes not in cache:
+                # exact=False keeps the float summation order of
+                # calculate_pairwise_dnds, so outputs (and tests/golden) are
+                # bit-for-bit unchanged; exact=True moves last digits (~1e-14).
+                cache[changes] = pairwise_counts_from_changes(
+                    ref.codons, ref, dict(changes), exact=EXACT_COUNTS)
+            pN, pS, n_diff, s_diff, n_sites, s_sites = cache[changes]
             dN, dS = jukes_cantor(pN), jukes_cantor(pS)
             results.append(
                 {
