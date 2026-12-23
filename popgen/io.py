@@ -32,14 +32,57 @@ def ensure_biallelic(callset: dict) -> None:
                 "Please provide a strictly biallelic VCF.")
 
 
+def drop_non_snps(callset: dict) -> dict:
+    """
+    Keep only SNP records: drop indels, MNPs, ``*`` and symbolic alleles and
+    records with no ALT (``ALT = .``), using scikit-allel's ``variants/is_snp``.
+
+    Multi-allelic SNPs are kept, so that ``ensure_biallelic`` still refuses
+    them; a multi-allelic indel is dropped. Every ``variants/*`` and
+    ``calldata/*`` array is filtered along its first (variant) axis. Arrays
+    are copied only when a record is dropped; a clean callset is returned
+    unchanged (the same dict and arrays). Logs one warning with the counts.
+
+    Args:
+        callset: scikit-allel callset with ``variants/is_snp`` and
+            ``variants/numalt``; without them it is returned unchanged.
+
+    Returns:
+        dict: The filtered callset.
+    """
+    if "variants/is_snp" not in callset or "variants/numalt" not in callset:
+        return callset
+    keep = np.asarray(callset["variants/is_snp"], dtype=bool)
+    if keep.all():
+        return callset
+    n_variants = keep.shape[0]
+    no_alt = np.asarray(callset["variants/numalt"]) == 0
+    n_no_alt = int(np.sum(no_alt & ~keep))
+    n_non_snp = int(np.sum(~keep)) - n_no_alt
+    filtered = {}
+    for key, value in callset.items():
+        if (key.startswith(("variants/", "calldata/"))
+                and getattr(value, "ndim", 0) >= 1
+                and value.shape[0] == n_variants):
+            value = value[keep]
+        filtered[key] = value
+    log.warning(f"Warning: dropped {n_non_snp} non-SNP records "
+                f"(indels/MNPs/*) and {n_no_alt} records with no ALT; "
+                f"{int(keep.sum())} of {n_variants} records kept.")
+    return filtered
+
+
 def read_vcf(vcf_file: str | Path, fields="*", require_gt: bool = True) -> tuple:
     """
     Read a VCF with scikit-allel; exit on unreadable or multi-allelic input.
+    Non-SNP records (indels, MNPs, ``*`` alleles, ``ALT = .``) are dropped
+    with one warning (``drop_non_snps``).
 
     Args:
         vcf_file: VCF path (plain or gzip-compressed).
-        fields: scikit-allel fields to load (``variants/numalt`` is added so
-            that multi-allelic sites are always detected).
+        fields: scikit-allel fields to load (``variants/numalt`` and
+            ``variants/is_snp`` are added so that multi-allelic and non-SNP
+            sites are always detected).
         require_gt: Exit if the VCF has no samples, or if genotypes were
             requested (``calldata/GT``) and the VCF has none.
 
@@ -48,12 +91,15 @@ def read_vcf(vcf_file: str | Path, fields="*", require_gt: bool = True) -> tuple
     """
     log.info(f"Reading VCF file {vcf_file}...")
     vcf_file = str(vcf_file)
-    # Read numalt whenever variants are loaded, so every script refuses
-    # multi-allelic input (a samples-only read stays a header-only read)
+    # Read numalt and is_snp whenever variants are loaded, so every script
+    # refuses multi-allelic input and analyses SNPs only (a samples-only read
+    # stays a header-only read)
     if fields != "*":
         fields = list(fields)
-        if any(f != "samples" for f in fields) and "variants/numalt" not in fields:
-            fields.append("variants/numalt")
+        if any(f != "samples" for f in fields):
+            for f in ("variants/numalt", "variants/is_snp"):
+                if f not in fields:
+                    fields.append(f)
     path = Path(vcf_file)
     if fields != ["samples"] and path.exists():
         ratio = GZIP_RATIO if path.name.endswith((".gz", ".bgz")) else 1
@@ -67,6 +113,9 @@ def read_vcf(vcf_file: str | Path, fields="*", require_gt: bool = True) -> tuple
     if callset is None:
         die("VCF file seems empty or invalid.")
 
+    # SNP filter first: a multi-allelic indel is dropped, a multi-allelic SNP
+    # still exits
+    callset = drop_non_snps(callset)
     if "variants/numalt" in callset:
         ensure_biallelic(callset)
 
