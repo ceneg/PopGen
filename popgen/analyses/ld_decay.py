@@ -78,8 +78,21 @@ def pairwise_r2(target, neighbors) -> np.ndarray:
     return r2
 
 
+def _called_arrays(gn) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """float64 (called mask V, values T with missing set to 0, T**2)."""
+    g = np.asarray(gn, dtype=float)
+    v = (g >= 0).astype(float)
+    t = np.where(g >= 0, g, 0.0)
+    return v, t, t * t
+
+
+# Upper bound on block rows x neighbour columns per float64 matrix (32 MB)
+_BLOCK_ELEMENTS = 1 << 22
+
+
 def calculate_windowed_ld(
-    gt, pos: np.ndarray, window_bp: int, bin_size: int = 100
+    gt, pos: np.ndarray, window_bp: int, bin_size: int = 100,
+    block_size: int = 512,
 ) -> tuple[np.ndarray, np.ndarray]:
     """
     Pairwise r^2 for variants within window_bp, accumulated into distance bins
@@ -87,39 +100,67 @@ def calculate_windowed_ld(
 
     Bin k holds distances in (k * bin_size, (k + 1) * bin_size].
 
+    Rows are processed in blocks of up to ``block_size`` variants: the
+    pairwise-complete sums (n, sx, sy, sxy, sxx, syy) of ``pairwise_r2`` come
+    from float64 matrix products. They are sums of small integers, hence
+    exact, so r^2 is bit-identical to ``pairwise_r2``; bins are accumulated
+    row by row in the same order, so the totals are bit-identical too.
+
     Returns:
         tuple: (r2_sum, n_pairs) arrays indexed by bin.
     """
     log.info(f"Calculating pairwise LD (window={window_bp} bp)...")
     gn = np.asarray(gt)
     pos = np.asarray(pos, dtype=np.int64)  # VCF POS is int32: pos + window overflows
+    window_bp = int(window_bp)
 
-    n_bins = max(1, -(-int(window_bp) // bin_size))
+    n_bins = max(1, -(-window_bp // bin_size))
     r2_sum = np.zeros(n_bins)
     n_pairs = np.zeros(n_bins, dtype=np.int64)
 
     n_vars = len(pos)
-
-    for i in range(n_vars):
-        start_pos = pos[i]
-        end_limit = start_pos + window_bp
-        idx_end = np.searchsorted(pos, end_limit, side="right")
-
-        if idx_end <= i + 1:
+    next_report = 1000
+    i0 = 0
+    while i0 < n_vars:
+        # Shrink the block where windows are dense, to bound memory
+        span0 = int(np.searchsorted(pos, pos[i0] + window_bp, side="right")) - i0
+        b = max(1, min(int(block_size), _BLOCK_ELEMENTS // max(span0, 1)))
+        i1 = min(i0 + b, n_vars)
+        j1 = int(np.searchsorted(pos, pos[i1 - 1] + window_bp, side="right"))
+        if j1 <= i0 + 1:
+            i0 = i1
             continue
 
-        r2 = pairwise_r2(gn[i], gn[i + 1 : idx_end])
-        keep = ~np.isnan(r2)
-        if not np.any(keep):
-            continue
+        vb, tb, t2b = _called_arrays(gn[i0:i1])
+        vn, tn, t2n = _called_arrays(gn[i0:j1])
+        n = vb @ vn.T
+        sx = tb @ vn.T
+        sy = vb @ tn.T
+        cov = n * (tb @ tn.T) - sx * sy
+        var_x = n * (t2b @ vn.T) - sx**2
+        var_y = n * (vb @ t2n.T) - sy**2
+        denom = var_x * var_y
 
-        dist = pos[i + 1 : idx_end][keep] - start_pos
+        rows = np.arange(i0, i1)[:, None]
+        cols = np.arange(i0, j1)[None, :]
+        dist = pos[i0:j1][None, :] - pos[i0:i1][:, None]
+        ok = (cols > rows) & (dist <= window_bp) & (denom > 1e-12)
+        r2 = np.zeros_like(denom)
+        r2[ok] = cov[ok] ** 2 / denom[ok]
         bins = np.clip((dist - 1) // bin_size, 0, n_bins - 1)
-        r2_sum += np.bincount(bins, weights=r2[keep], minlength=n_bins)
-        n_pairs += np.bincount(bins, minlength=n_bins)
 
-        if i % 1000 == 0 and i > 0:
-            log.info(f"Processed {i}/{n_vars} variants...")
+        for k in range(i1 - i0):
+            keep = ok[k]
+            if not keep.any():
+                continue
+            row_bins = bins[k, keep]
+            r2_sum += np.bincount(row_bins, weights=r2[k, keep], minlength=n_bins)
+            n_pairs += np.bincount(row_bins, minlength=n_bins)
+
+        if i1 >= next_report and i1 < n_vars:
+            log.info(f"Processed {i1}/{n_vars} variants...")
+            next_report = (i1 // 1000 + 1) * 1000
+        i0 = i1
 
     log.info("Calculation complete.")
     return r2_sum, n_pairs
