@@ -66,10 +66,15 @@ def drop_non_snps(callset: dict) -> dict:
                 and value.shape[0] == n_variants):
             value = value[keep]
         filtered[key] = value
-    log.warning(f"Warning: dropped {n_non_snp} non-SNP records "
-                f"(indels/MNPs/*) and {n_no_alt} records with no ALT; "
-                f"{int(keep.sum())} of {n_variants} records kept.")
+    log.warning(f"Warning: dropped {_records(n_non_snp, 'non-SNP ')} "
+                f"(indels/MNPs/*) and {_records(n_no_alt)} with no ALT; "
+                f"{int(keep.sum())} of {_records(n_variants)} kept.")
     return filtered
+
+
+def _records(n: int, kind: str = "") -> str:
+    """``"1 record"`` or ``"N records"``, with ``kind`` before the noun."""
+    return f"{n} {kind}record{'' if n == 1 else 's'}"
 
 
 def read_vcf(vcf_file: str | Path, fields="*", require_gt: bool = True) -> tuple:
@@ -115,7 +120,11 @@ def read_vcf(vcf_file: str | Path, fields="*", require_gt: bool = True) -> tuple
 
     # SNP filter first: a multi-allelic indel is dropped, a multi-allelic SNP
     # still exits
+    n_records = len(callset.get("variants/is_snp", []))
     callset = drop_non_snps(callset)
+    if n_records and not len(callset["variants/is_snp"]):
+        die(f"{vcf_file} has no SNP records ({_records(n_records)} read, all "
+            "indels, MNPs, '*' or symbolic alleles, or with no ALT).")
     if "variants/numalt" in callset:
         ensure_biallelic(callset)
 

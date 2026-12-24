@@ -5,7 +5,7 @@ import logging
 import numpy as np
 import pytest
 
-from popgen.io import drop_non_snps, read_vcf
+from popgen.io import _records, drop_non_snps, read_vcf
 
 VCF_HEADER = (
     "##fileformat=VCFv4.2\n"
@@ -66,7 +66,8 @@ def test_mixed_vcf_keeps_only_snps_row_aligned(tmp_path, caplog, fields):
     assert len(warns) == 1
     msg = warns[0].getMessage()
     assert "dropped 3 non-SNP records" in msg
-    assert "1 records with no ALT" in msg
+    assert "1 record with no ALT" in msg
+    assert "3 of 7 records kept" in msg
 
 
 @pytest.mark.parametrize("row, n_non_snp, n_no_alt", [
@@ -88,8 +89,8 @@ def test_each_non_snp_kind_dropped_and_counted(tmp_path, caplog, row,
     warns = warnings_of(caplog)
     assert len(warns) == 1
     msg = warns[0].getMessage()
-    assert f"dropped {n_non_snp} non-SNP records" in msg
-    assert f"{n_no_alt} records with no ALT" in msg
+    assert f"dropped {n_non_snp} non-SNP record{'' if n_non_snp == 1 else 's'} " in msg
+    assert f" {n_no_alt} record{'' if n_no_alt == 1 else 's'} with no ALT" in msg
 
 
 def test_clean_snp_vcf_no_warning_and_no_copy(tmp_path, caplog):
@@ -125,7 +126,7 @@ def test_multiallelic_indel_dropped_not_fatal(tmp_path, caplog):
         _, gt, callset = read_vcf(vcf, fields=FIELDS)
     assert gt.shape[0] == 1
     assert list(callset["variants/POS"]) == [10]
-    assert "dropped 1 non-SNP records" in warnings_of(caplog)[0].getMessage()
+    assert "dropped 1 non-SNP record " in warnings_of(caplog)[0].getMessage()
 
 
 def test_is_snp_added_to_requested_fields(tmp_path):
@@ -140,3 +141,20 @@ def test_samples_only_read_is_unfiltered_header_read(tmp_path):
     samples, gt, callset = read_vcf(vcf, fields=["samples"])
     assert list(samples) == ["A", "B"] and gt is None
     assert "variants/is_snp" not in callset
+
+
+@pytest.mark.parametrize("n, kind, expected", [
+    (0, "", "0 records"), (1, "", "1 record"), (2, "non-SNP ", "2 non-SNP records"),
+    (1, "non-SNP ", "1 non-SNP record"),
+])
+def test_records_pluralised(n, kind, expected):
+    assert _records(n, kind) == expected
+
+
+@pytest.mark.parametrize("fields", [FIELDS, ["samples", "calldata/GT"], "*"])
+def test_vcf_without_any_snp_exits_with_clear_message(tmp_path, caplog, fields):
+    vcf = write_vcf(tmp_path, [INDEL, MNP, STAR, NO_ALT])
+    with pytest.raises(SystemExit):
+        read_vcf(vcf, fields=fields)
+    errors = [r.getMessage() for r in caplog.records if r.levelname == "ERROR"]
+    assert any("no SNP records (4 records read" in m for m in errors), errors

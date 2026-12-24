@@ -1,5 +1,27 @@
 # Changelog
 
+## Unreleased
+
+Results of the example data and of SNP-only VCFs are unchanged.
+
+* All scripts **(results change for VCFs with non-SNP records)**: records
+  that are not SNPs (indels, MNPs, `*` and symbolic alleles, and records with
+  `ALT = .`) are dropped when the VCF is read, with one warning that counts
+  them, before the check for multi-allelic sites (before: every script but
+  `selection.py` analysed them as if they were SNPs, and a multi-allelic
+  indel stopped the run). A
+  multi-allelic SNP still stops the run. A VCF with no SNP record left stops
+  with a clear error (before: "pairs of samples share no called site").
+* `ld_decay.py`: pairwise r² are computed in blocks as BLAS matrix products,
+  7.8–22× faster, with bit-identical r² and bins. Tip: on a shared machine,
+  `OPENBLAS_NUM_THREADS=4` limits the BLAS threads, often at no loss of
+  speed.
+* `selection.py`: each sample's dN/dS counts come from the reference's
+  per-gene totals and only the codons in which the sample differs, 12–50×
+  faster, with bit-identical results. `EXACT_COUNTS = True` in
+  `popgen/analyses/selection.py` accumulates the counts exactly in integers
+  instead (values change only in the last digits, about 1e-14).
+
 ## 1.11 (2026-11-27)
 
 Input checks and edge cases found in an audit of 1.10. Results of the

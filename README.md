@@ -106,7 +106,10 @@ mutations are random, i.e. neutral), LD falls to half its maximum at about
 
 All scripts print `--help`. Input formats are described in
 [docs/input_formats.md](docs/input_formats.md): the VCF must be biallelic,
-and the metadata is a tab-separated file with a `strain` column.
+and the metadata is a tab-separated file with a `strain` column. Every script
+analyses SNPs only: indels, MNPs, `*` and symbolic alleles and records with
+`ALT = .` are dropped when the VCF is read (one warning gives their number),
+before the check for multi-allelic sites.
 
 **Output location.** `--out DIR/NAME` writes the tables to
 `DIR/results/NAME.*` and the figures to `DIR/results/png/` and
@@ -177,6 +180,12 @@ allele, all variants. Writes binned mean r² (`PREFIX.ld_decay.tsv`: bin centre
 the half-decay distance (where the LOWESS curve falls to half of its own
 maximum) is logged.
 
+The pairwise r² of a window are computed in blocks of variants as BLAS matrix
+products (7.8–22× faster than one variant pair at a time, with bit-identical
+r² and bins). NumPy's BLAS uses all cores by default; on a shared machine, or
+when the blocks are small, limiting it is often as fast, e.g.
+`OPENBLAS_NUM_THREADS=4 python scripts/ld_decay.py ...`.
+
 ### selection.py
 
 ```bash
@@ -190,6 +199,13 @@ and the tree annotated with dN, dS and dN/dS (`PREFIX.dS.tree.png`,
 `PREFIX.dN.tree.png`, `PREFIX.dN_dS.tree.png` and `.svg`), drawn as given in the
 Newick file. dN/dS is `inf` when dS = 0 < dN and NaN when both are 0. `--jobs`
 sets the number of worker processes (default: available CPU cores but one).
+
+Each sample's counts are computed from the reference's per-gene totals and
+only the codons in which the sample differs (12–50× faster than comparing
+every codon), with results bit-for-bit identical to the full comparison.
+Setting `EXACT_COUNTS = True` in `popgen/analyses/selection.py` accumulates
+the counts exactly in integers instead (independent of codon order; values
+change only in the last digits, about 1e-14).
 
 ### recombination.py
 

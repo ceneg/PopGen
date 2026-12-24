@@ -7,8 +7,13 @@ Small examples of every format are in [`examples/data/`](../examples/data/)
 
 * VCF 4.x, plain text (`.vcf`) or gzip-compressed (`.vcf.gz`), as read by
   scikit-allel.
-* **Biallelic sites only.** Every script stops if any site has more than one
-  ALT allele. Filter first, e.g. `bcftools view -m2 -M2 -v snps`.
+* **SNPs only.** Records that are not SNPs (indels, MNPs and other multi-base
+  variants, `*` and symbolic alleles such as `<DEL>`, and records without an
+  ALT allele, `ALT = .`) are dropped when the VCF is read, with one warning
+  that counts them. A VCF with no SNP record left stops with an error.
+* **Biallelic sites only.** Every script stops if any SNP has more than one
+  ALT allele (a multi-allelic indel is simply dropped). Filter first, e.g.
+  `bcftools view -m2 -M2 -v snps`.
 * Genotypes in the `GT` field. The scripts are written for **haploid** calls
   (`0`, `1`, `.`). Diploid calls are accepted by `diversity.py`,
   `structure.py`, `network.py` and `ld_decay.py` (alternate-allele counts
@@ -33,7 +38,7 @@ Small examples of every format are in [`examples/data/`](../examples/data/)
 * Sample names must match the `strain` column of the metadata and, for
   `selection.py`, the tip names of the tree.
 * For `selection.py`, `CHROM` and `POS` must refer to the same reference FASTA
-  and GFF; indels and multi-base variants are skipped.
+  and GFF.
 
 The whole VCF is loaded into memory; expect peak memory of the order of the
 uncompressed VCF size (each script logs a warning when less is available).
