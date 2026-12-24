@@ -6,6 +6,7 @@ it with a pie chart of metadata categories at every node.
 
 import argparse
 import logging
+import re
 from collections import defaultdict
 
 import matplotlib
@@ -16,6 +17,7 @@ import networkx as nx
 import numpy as np
 import pandas as pd
 from networkx.algorithms.tree import minimum_spanning_tree as nx_mst
+from scipy.cluster.hierarchy import fcluster, linkage
 from scipy.spatial.distance import squareform
 
 from popgen.cli import (
@@ -50,37 +52,53 @@ from popgen.runlog import setup_logging
 log = logging.getLogger("network")
 
 
+def natural_key(name) -> tuple:
+    """Sort key for natural name order: S2 before S10, ties by plain text."""
+    text = str(name)
+    return [int(t) if t.isdigit() else t for t in re.split(r"(\d+)", text)], text
+
+
 def collapse_sequences(
     names, diff_square: np.ndarray, threshold: int
 ) -> tuple[dict[str, str], list[int]]:
     """
-    Group samples whose genotypes differ at no more than ``threshold`` sites.
+    Group samples by complete-linkage clustering of their differences, cut at
+    ``threshold``: every two members of a group differ at no more than
+    ``threshold`` sites.
 
-    Greedy, in input order: each sample joins the first group whose
-    representative (its first member) is within the threshold.
+    The samples are clustered in natural name order (``natural_key``), so ties
+    between equal differences are broken by name and the result does not
+    depend on the input order. Groups are numbered G1, G2, ... by their first
+    member in that order, which is also the group's representative.
 
     Args:
-        names: Sample names.
+        names: Sample names (unique).
         diff_square: Square matrix of differing sites between samples (sites
             called in both), from ``distance_matrices``.
         threshold: Largest number of differences within a group.
 
     Returns:
-        tuple: ({sample: "G<n>"}, sample indices of the group representatives).
-        The representatives' distances are ``diff_square[np.ix_(reps, reps)]``.
+        tuple: ({sample: "G<n>"}, sample indices of the group representatives,
+        in group order). The representatives' distances are
+        ``diff_square[np.ix_(reps, reps)]``.
     """
     log.info(f"Clustering sequences with contract threshold {threshold}...")
+    order = sorted(range(len(names)), key=lambda i: natural_key(names[i]))
+    if len(order) < 2:
+        labels = [1] * len(order)
+    else:
+        sub = np.asarray(diff_square, dtype=float)[np.ix_(order, order)]
+        tree = linkage(squareform(sub, checks=False), method="complete")
+        labels = fcluster(tree, t=threshold, criterion="distance")
+
+    group_of_label = {}
     reps = []
     cluster_map = {}
-
-    for i, name in enumerate(names):
-        for idx, rep in enumerate(reps):
-            if diff_square[i, rep] <= threshold:
-                cluster_map[name] = f"G{idx + 1}"
-                break
-        else:
+    for i, label in zip(order, labels):
+        if label not in group_of_label:
             reps.append(i)
-            cluster_map[name] = f"G{len(reps)}"
+            group_of_label[label] = f"G{len(reps)}"
+        cluster_map[names[i]] = group_of_label[label]
 
     log.info(f"Identified {len(reps)} unique genotypes (clusters).")
     return cluster_map, reps
@@ -216,7 +234,8 @@ def main() -> None:
         "--contract",
         type=non_negative_int,
         default=0,
-        help="Collapse samples differing at <= this many sites (default 0)",
+        help="Collapse samples into groups whose members all differ at <= this "
+        "many sites (complete linkage; default 0)",
     )
     add_out_argument(parser, required=False, default="msn")
     add_keep_filtered_argument(parser)

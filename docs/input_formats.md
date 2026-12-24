@@ -82,9 +82,20 @@ Lowercase (soft-masked) bases are accepted.
 
 ## Annotation (`--gff`: `selection.py`)
 
-GFF3. Only `CDS` lines are used. CDS lines are grouped into coding sequences by
-their `Parent` attribute (falling back to `gene`, then `ID`), and the phase
-column is respected. NCBI RefSeq GFF3 files work as they are.
+GFF3. CDS lines are grouped into coding sequences (transcripts) by their
+`Parent` attribute (falling back to `gene`, then `ID`); a CDS with several
+comma-separated Parents belongs to each of them. The phase column is
+respected. NCBI RefSeq GFF3 files work as they are.
+
+Multi-isoform files: when a transcript's own feature (`mRNA`, `transcript`,
+...) has a `Parent` gene, only one transcript per gene is analysed, the one
+with the longest total CDS length (ties: the alphabetically first transcript
+ID), and the log reports how many alternative isoforms were dropped. Otherwise
+the exons shared by alternative isoforms would be counted once per isoform in
+the genome-wide sites and differences. A CDS whose Parent has no such feature
+(no mRNA/gene hierarchy) is treated as a gene of its own. The `gene` column of
+`PREFIX.tsv` holds the ID of the transcript used (without a leading `gene-`
+or `cds-`).
 
 ## Tree (`--nwk`: `selection.py`)
 

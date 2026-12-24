@@ -165,8 +165,15 @@ per-group densities in the `.annotated` figures) instead of scatter plots.
 python scripts/network.py --vcf VCF [--meta META] [--contract N] [--distances K] [--diameter D] [--out PREFIX]
 ```
 
-* `--contract N`: collapse samples that differ at no more than N sites
-  (default 0: only identical genotypes).
+* `--contract N`: collapse samples into groups in which every two members
+  differ at no more than N sites (complete-linkage clustering; default 0:
+  no differences). Sites missing in either sample of a pair are not counted,
+  so with missing data "0 differences" does not mean identical genotypes,
+  and a sample that is 0 sites from two samples which differ from each
+  other joins only one of them. Ties are broken by sample name (natural
+  order, S2 before S10), so the groups do not depend on the sample order in
+  the VCF; groups are numbered G1, G2, ... by their first member in that
+  order, which also represents the group in the tree.
 * `--distances K`: spring-layout node spacing (networkx `k`, default 1.0).
 * `--diameter D`: radius of the largest pie chart in layout units (default
   0.05).
@@ -211,6 +218,11 @@ and the tree annotated with dN, dS and dN/dS (`PREFIX.dS.tree.png`,
 `PREFIX.dN.tree.png`, `PREFIX.dN_dS.tree.png` and `.svg`), drawn as given in the
 Newick file. dN/dS is `inf` when dS = 0 < dN and NaN when both are 0. `--jobs`
 sets the number of worker processes (default: available CPU cores but one).
+
+With alternative isoforms in the GFF3 (several mRNAs of one gene), each gene
+is analysed once, with its transcript of longest total CDS (ties: first
+transcript ID), so shared exons are not counted twice; the log names the
+number of isoforms dropped. See [docs/input_formats.md](docs/input_formats.md).
 
 Each sample's counts are computed from the reference's per-gene totals and
 only the codons in which the sample differs (12–50× faster than comparing

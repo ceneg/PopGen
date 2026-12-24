@@ -95,19 +95,72 @@ def load_reference_genome(fasta_path: str) -> dict[str, str]:
     return ref_genome
 
 
-def parse_gff(gff_path: str) -> dict[str, list[dict]]:
-    """
-    Collect CDS features per gene (transcript) from a GFF3 file.
+def strip_id_prefix(feature_id: str) -> str:
+    """GFF ID without a leading ``gene-`` or ``cds-`` (NCBI style)."""
+    if feature_id.startswith("gene-"):
+        feature_id = feature_id[5:]
+    if feature_id.startswith("cds-"):
+        feature_id = feature_id[4:]
+    return feature_id
 
-    CDS lines are grouped by their ``Parent`` attribute (else ``gene``, else
-    ``ID``), without a leading ``gene-`` or ``cds-``.
+
+def canonical_isoforms(
+    transcripts: dict[str, list[dict]], gene_of: dict[str, str]
+) -> tuple[dict[str, list[dict]], int, int]:
+    """
+    Keep one transcript per gene: the one with the longest total CDS length,
+    ties broken by the smaller transcript ID.
+
+    Without this, the exons that alternative isoforms share would be counted
+    once per isoform in the genome-wide pooled sites and differences.
+
+    Args:
+        transcripts: {transcript_id: CDS list}, in GFF order.
+        gene_of: {transcript_id: gene_id} for transcripts whose GFF feature
+            names a Parent gene; other transcripts are genes of their own.
 
     Returns:
-        dict: {gene_id: [{"chrom", "start", "end", "strand", "phase"}]}, with
-        0-based half-open coordinates, sorted by start.
+        tuple: ({transcript_id: CDS list} of the kept transcripts in GFF
+        order, number of transcripts dropped, number of genes with more than
+        one transcript).
+    """
+    by_gene = defaultdict(list)
+    for tid in transcripts:
+        by_gene[gene_of.get(tid, tid)].append(tid)
+
+    def cds_length(tid):
+        return sum(c["end"] - c["start"] for c in transcripts[tid])
+
+    keep = set()
+    n_multi = 0
+    for tids in by_gene.values():
+        if len(tids) > 1:
+            n_multi += 1
+        keep.add(min(tids, key=lambda t: (-cds_length(t), t)))
+    kept = {tid: cds for tid, cds in transcripts.items() if tid in keep}
+    return kept, len(transcripts) - len(kept), n_multi
+
+
+def parse_gff(gff_path: str) -> dict[str, list[dict]]:
+    """
+    Collect CDS features per gene from a GFF3 file, one transcript per gene.
+
+    CDS lines are grouped into transcripts by their ``Parent`` attribute (else
+    ``gene``, else ``ID``); a CDS with several comma-separated Parents belongs
+    to each of them. A transcript whose own feature (mRNA, transcript, ...)
+    has a ``Parent`` belongs to that gene, and of several transcripts of one
+    gene only the one with the longest total CDS is kept (``canonical_isoforms``).
+    A CDS Parent without such a feature (no mRNA/gene hierarchy) is a gene of
+    its own.
+
+    Returns:
+        dict: {transcript_id: [{"chrom", "start", "end", "strand", "phase"}]}
+        in GFF order, IDs without a leading ``gene-`` or ``cds-``, with 0-based
+        half-open coordinates, sorted by start.
     """
     log.info(f"Parsing GFF file: {gff_path}")
-    genes = defaultdict(list)
+    transcripts = defaultdict(list)
+    parent_of = {}  # feature ID -> its Parent, for non-CDS features
     try:
         with open(gff_path) as f:
             for line in f:
@@ -118,8 +171,6 @@ def parse_gff(gff_path: str) -> dict[str, list[dict]]:
                     continue
 
                 chrom, _, feature, start, end, _, strand, phase, attr = parts
-                if feature != "CDS":
-                    continue
 
                 attr_dict = {}
                 for item in attr.split(";"):
@@ -127,19 +178,20 @@ def parse_gff(gff_path: str) -> dict[str, list[dict]]:
                         key, val = item.strip().split("=", 1)
                         attr_dict[key] = val
 
-                gene_id = (
-                    attr_dict.get("Parent")
-                    or attr_dict.get("gene")
-                    or attr_dict.get("ID")
-                )
-                if gene_id:
-                    if gene_id.startswith("gene-"):
-                        gene_id = gene_id[5:]
-                    if gene_id.startswith("cds-"):
-                        gene_id = gene_id[4:]
+                if feature != "CDS":
+                    if "ID" in attr_dict and attr_dict.get("Parent"):
+                        parent_of.setdefault(attr_dict["ID"], attr_dict["Parent"])
+                    continue
 
-                if gene_id:
-                    genes[gene_id].append(
+                parents = attr_dict.get("Parent")
+                if parents:
+                    tids = [p for p in parents.split(",") if p]
+                else:
+                    tid = attr_dict.get("gene") or attr_dict.get("ID")
+                    tids = [tid] if tid else []
+
+                for tid in tids:
+                    transcripts[tid].append(
                         {
                             "chrom": chrom,
                             "start": int(start) - 1,  # 0-based
@@ -149,8 +201,19 @@ def parse_gff(gff_path: str) -> dict[str, list[dict]]:
                         }
                     )
 
-        for gene in genes:
-            genes[gene].sort(key=lambda x: x["start"])
+        kept, n_dropped, n_multi = canonical_isoforms(transcripts, parent_of)
+        if n_dropped:
+            log.info(
+                f"Alternative isoforms: kept the longest-CDS transcript of each "
+                f"gene with several (genes: {n_multi}); dropped transcripts: "
+                f"{n_dropped}, so that shared exons are counted once."
+            )
+
+        genes = {}
+        for tid, cds_list in kept.items():
+            genes.setdefault(strip_id_prefix(tid), []).extend(cds_list)
+        for cds_list in genes.values():
+            cds_list.sort(key=lambda x: x["start"])
 
         log.info(f"Found {len(genes)} genes with CDS entries.")
         return genes

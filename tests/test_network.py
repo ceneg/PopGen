@@ -27,6 +27,79 @@ def test_collapse_ignores_missing(net):
     assert dist[0, 1] == 3
 
 
+def groups_of(cluster_map):
+    """Partition as a set of frozensets of sample names."""
+    members = {}
+    for sample, gid in cluster_map.items():
+        members.setdefault(gid, set()).add(sample)
+    return {frozenset(m) for m in members.values()}
+
+
+def collapse_all_orders(net, names, diff_square, threshold):
+    """collapse_sequences on every input order: {(cluster_map, rep names)}."""
+    from itertools import permutations
+
+    results = set()
+    for perm in permutations(range(len(names))):
+        p_names = [names[i] for i in perm]
+        p_diff = diff_square[np.ix_(perm, perm)]
+        cluster_map, reps = net.collapse_sequences(p_names, p_diff, threshold)
+        results.add((tuple(sorted(cluster_map.items())),
+                     tuple(p_names[r] for r in reps)))
+    return results
+
+
+def test_collapse_triangle_independent_of_order(net):
+    """d(A,B) = d(B,C) = 1, d(A,C) = 2: greedy gave {A,B},{C} or {A,B,C}."""
+    names = ["A", "B", "C"]
+    diff_square = np.array([[0, 1, 2], [1, 0, 1], [2, 1, 0]], dtype=float)
+    results = collapse_all_orders(net, names, diff_square, 1)
+    assert len(results) == 1
+    (cluster_map, reps), = results
+    cluster_map = dict(cluster_map)
+    assert groups_of(cluster_map) == {frozenset("AB"), frozenset("C")}
+    assert cluster_map == {"A": "G1", "B": "G1", "C": "G2"}
+    assert reps == ("A", "C")
+    # complete linkage: no group spans more than the threshold
+    for group in groups_of(cluster_map):
+        idx = [names.index(s) for s in group]
+        assert diff_square[np.ix_(idx, idx)].max() <= 1
+
+
+def test_collapse_missing_data_independent_of_order(net):
+    """A = (0, .), B = (0, 1), C = (0, 0): A is 0 from both B and C."""
+    from scipy.spatial.distance import squareform
+
+    from popgen.genotypes import distance_matrices
+
+    names = ["A", "B", "C"]
+    g = np.array([[0, -1], [0, 1], [0, 0]])
+    diff_square = squareform(distance_matrices(g)[1])
+    assert diff_square.tolist() == [[0, 0, 0], [0, 0, 1], [0, 1, 0]]
+    results = collapse_all_orders(net, names, diff_square, 0)
+    assert len(results) == 1
+    (cluster_map, _), = results
+    groups = groups_of(dict(cluster_map))
+    assert len(groups) == 2 and frozenset("BC") not in groups
+    assert groups in ({frozenset("AB"), frozenset("C")},
+                      {frozenset("AC"), frozenset("B")})
+
+
+def test_collapse_edge_cases(net):
+    assert net.collapse_sequences([], np.zeros((0, 0)), 0) == ({}, [])
+    assert net.collapse_sequences(["x"], np.zeros((1, 1)), 0) == ({"x": "G1"}, [0])
+    cluster_map, reps = net.collapse_sequences(["b", "a", "c"], np.zeros((3, 3)), 0)
+    assert cluster_map == {"a": "G1", "b": "G1", "c": "G1"} and reps == [1]
+
+
+def test_collapse_numbers_groups_in_natural_name_order(net):
+    names = ["S10", "S2", "S1"]
+    diff_square = np.array([[0, 5, 5], [5, 0, 5], [5, 5, 0]], dtype=float)
+    cluster_map, reps = net.collapse_sequences(names, diff_square, 0)
+    assert cluster_map == {"S1": "G1", "S2": "G2", "S10": "G3"}
+    assert [names[r] for r in reps] == ["S1", "S2", "S10"]
+
+
 def test_layout_draws_short_edges_shorter(net):
     import networkx as nx
 
@@ -65,7 +138,12 @@ def near_identical_genotypes():
 
 
 def test_collapse_matches_v101_record(net):
-    """T-NET-1 (R6): collapse and representative distances as recorded from v1.01."""
+    """
+    T-NET-1 (R6): collapse and representative distances as recorded from v1.01,
+    regenerated for complete linkage: at threshold 0 v1.01 grouped s0, s3 and
+    s6 although s3 and s6 differ at one site (both are 0 from s0 only through
+    missing calls); thresholds 2 and 5 are unchanged.
+    """
     import json
     import os
 

@@ -351,3 +351,93 @@ def test_draw_annotated_tree_keeps_topology(sel, tmp_path, monkeypatch):
 def test_build_rejects_inconsistent_cds(sel, cds_list):
     with pytest.raises(ValueError):
         sel.build_gene_sequences("ACGTACGTACGTA", cds_list, None, 1)
+
+
+def test_parse_gff_keeps_longest_isoform_per_gene(sel, tmp_path, caplog):
+    """One transcript per gene: longest total CDS, ties by transcript ID."""
+    import logging
+
+    gff = tmp_path / "iso.gff"
+    gff.write_text(
+        "##gff-version 3\n"
+        "c1\tx\tgene\t1\t90\t.\t+\t.\tID=gene-g1\n"
+        "c1\tx\tmRNA\t1\t90\t.\t+\t.\tID=rna-short;Parent=gene-g1\n"
+        "c1\tx\tCDS\t1\t30\t.\t+\t0\tID=cds-s;Parent=rna-short\n"
+        "c1\tx\tmRNA\t1\t90\t.\t+\t.\tID=rna-long;Parent=gene-g1\n"
+        "c1\tx\tCDS\t1\t30\t.\t+\t0\tID=cds-l;Parent=rna-long\n"
+        "c1\tx\tCDS\t61\t90\t.\t+\t0\tID=cds-l;Parent=rna-long\n"
+        # equal CDS lengths: the smaller transcript ID wins
+        "c1\tx\tmRNA\t101\t130\t.\t+\t.\tID=rna-b;Parent=gene-g2\n"
+        "c1\tx\tCDS\t101\t130\t.\t+\t0\tID=cds-b;Parent=rna-b\n"
+        "c1\tx\tmRNA\t101\t130\t.\t+\t.\tID=rna-a;Parent=gene-g2\n"
+        "c1\tx\tCDS\t104\t133\t.\t+\t0\tID=cds-a;Parent=rna-a\n"
+        # a CDS shared by two transcripts of g3 (comma-separated Parents)
+        "c1\tx\tmRNA\t201\t260\t.\t+\t.\tID=rna-c;Parent=gene-g3\n"
+        "c1\tx\tmRNA\t201\t230\t.\t+\t.\tID=rna-d;Parent=gene-g3\n"
+        "c1\tx\tCDS\t201\t230\t.\t+\t0\tID=cds-cd;Parent=rna-c,rna-d\n"
+        "c1\tx\tCDS\t231\t260\t.\t+\t0\tID=cds-c;Parent=rna-c\n"
+        # no mRNA/gene hierarchy: CDS Parent and CDS ID are genes of their own
+        "c1\tx\tCDS\t301\t330\t.\t+\t0\tID=cds-p;Parent=lonely\n"
+        "c1\tx\tCDS\t401\t430\t.\t+\t0\tID=cds-q\n"
+    )
+    with caplog.at_level(logging.INFO, logger="selection"):
+        genes = sel.parse_gff(str(gff))
+    assert genes == {
+        "rna-long": [cds(0, 30), cds(60, 90)],
+        "rna-c": [cds(200, 230), cds(230, 260)],
+        "rna-a": [cds(103, 133)],
+        "lonely": [cds(300, 330)],
+        "q": [cds(400, 430)],
+    }
+    assert list(genes) == ["rna-long", "rna-a", "rna-c", "lonely", "q"]  # GFF order
+    assert "(genes: 3); dropped transcripts: 3," in caplog.text
+
+
+def test_parse_gff_isoforms_independent_of_order(sel, tmp_path):
+    lines = [
+        "c1\tx\tmRNA\t1\t90\t.\t+\t.\tID=t2;Parent=g\n",
+        "c1\tx\tCDS\t1\t60\t.\t+\t0\tParent=t2\n",
+        "c1\tx\tmRNA\t1\t90\t.\t+\t.\tID=t1;Parent=g\n",
+        "c1\tx\tCDS\t1\t60\t.\t+\t0\tParent=t1\n",
+    ]
+    picked = set()
+    for order in (lines, lines[2:] + lines[:2], lines[::-1]):
+        gff = tmp_path / "o.gff"
+        gff.write_text("".join(order))
+        picked.add(tuple(sel.parse_gff(str(gff))))
+    assert picked == {("t1",)}
+
+
+def test_alternative_isoform_does_not_change_genome_wide_dnds(tmp_path):
+    """Two overlapping isoforms of one gene give the single-isoform results."""
+    from conftest import PROJECT_ROOT
+
+    data = PROJECT_ROOT / "examples" / "data"
+    src = (data / "example.gff").read_text()
+    # A shorter isoform of ctg1_g1: its first exon only (633 bp).
+    alt = ("ctg1\tsim\tmRNA\t307\t939\t.\t+\t.\tID=rna-ctg1_g1_alt;Parent={}\n"
+           "ctg1\tsim\tCDS\t307\t939\t.\t+\t0\t"
+           "ID=cds-ctg1_g1_alt;Parent=rna-ctg1_g1_alt\n")
+    assert "ID=rna-ctg1_g1;Parent=gene-ctg1_g1\n" in src
+
+    outputs = {}
+    for name, extra in (("single", ""),
+                        ("isoforms", alt.format("gene-ctg1_g1")),
+                        ("other_gene", alt.format("gene-other"))):
+        run_dir = tmp_path / name
+        run_dir.mkdir()
+        gff = run_dir / "a.gff"
+        gff.write_text(src + extra)
+        result = run_selection(run_dir, data / "example.vcf", gff)
+        assert result.returncode == 0, result.stdout + result.stderr
+        res = run_dir / "results"
+        outputs[name] = ((res / "sel.summary.tsv").read_text(),
+                         (res / "sel.tsv").read_text())
+        if name == "isoforms":
+            out = result.stdout + result.stderr
+            assert "(genes: 1); dropped transcripts: 1," in out
+
+    assert outputs["isoforms"] == outputs["single"]
+    # The fixture would detect double counting: as a separate gene the
+    # shared exon changes the pooled genome-wide values.
+    assert outputs["other_gene"][0] != outputs["single"][0]

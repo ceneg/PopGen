@@ -4,6 +4,27 @@
 
 Results of the example data are unchanged.
 
+* `network.py` **(results change)**: samples are grouped by complete-linkage
+  hierarchical clustering of their pairwise differences, cut at
+  `--contract`, so every two members of a group differ at no more than
+  `--contract` sites (before: greedily in VCF order against each group's
+  first member, so the number and membership of groups depended on sample
+  order and two members could differ at up to twice the threshold; with
+  missing data, even `--contract 0` could group samples that differ). Ties
+  are broken by natural sample-name order, which also numbers the groups
+  (G1, G2, ...) and picks each group's representative (its first member),
+  so results no longer depend on the sample order in the VCF.
+* `selection.py` **(results change for GFF3 files with alternative
+  isoforms)**: of several mRNA/transcript features with the same `Parent`
+  gene, only the transcript with the longest total CDS (ties: first
+  transcript ID) is analysed, and the log counts the isoforms dropped
+  (before: every isoform was a separate gene, so shared exons were counted
+  once per isoform in the genome-wide sites and differences; e.g. 293 extra
+  transcripts of 258 genes in the NCBI RefSeq GFF3 of *Exophiala
+  dermatitidis*). A CDS with several comma-separated Parents now belongs to
+  each of them (before: to one transcript named by the whole list). GFF3
+  files without an mRNA/gene hierarchy are read as before.
+
 * All scripts **(results change for VCFs with failed FILTERs)**: records
   whose FILTER is neither `PASS` nor `.` (e.g. `LowQual`) are dropped when
   the VCF is read, with one warning that counts them by FILTER value
