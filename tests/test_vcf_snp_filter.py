@@ -158,3 +158,29 @@ def test_vcf_without_any_snp_exits_with_clear_message(tmp_path, caplog, fields):
         read_vcf(vcf, fields=fields)
     errors = [r.getMessage() for r in caplog.records if r.levelname == "ERROR"]
     assert any("no SNP records (4 records read" in m for m in errors), errors
+
+
+SPLIT_A = "c1\t10\t.\tA\tG\t.\tPASS\t.\tGT\t0\t0\n"  # second ALT of POS 10
+
+
+@pytest.mark.parametrize("fields", [FIELDS, ["samples", "calldata/GT"], "*"])
+def test_split_multiallelic_site_exits(tmp_path, caplog, fields):
+    """A multi-allelic site split into biallelic records (bcftools norm -m-)
+    passes the numalt check record by record but would be counted as two
+    sites (pairwise differences inflated), so read_vcf refuses it."""
+    vcf = write_vcf(tmp_path, [SNP_ROWS[0], SPLIT_A, SNP_ROWS[1], SNP_ROWS[2]])
+    with pytest.raises(SystemExit):
+        read_vcf(vcf, fields=fields)
+    errors = [r.getMessage() for r in caplog.records if r.levelname == "ERROR"]
+    assert any("1 positions have more than one SNP record (c1:10)" in m
+               for m in errors), errors
+
+
+def test_same_position_on_other_contig_or_indel_is_not_a_duplicate(tmp_path):
+    other_contig = "c2\t10\t.\tA\tG\t.\tPASS\t.\tGT\t0\t1\n"
+    indel_at_snp = "c1\t10\t.\tA\tAT\t.\tPASS\t.\tGT\t1\t1\n"
+    vcf = write_vcf(tmp_path, [SNP_ROWS[0], indel_at_snp, SNP_ROWS[1],
+                               other_contig, SNP_ROWS[2]])
+    _, gt, callset = read_vcf(vcf, fields=["samples", "calldata/GT"])
+    assert gt.shape[0] == 4
+    assert list(callset["variants/POS"]) == [10, 50, 10, 70]

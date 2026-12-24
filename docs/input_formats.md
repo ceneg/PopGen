@@ -13,7 +13,11 @@ Small examples of every format are in [`examples/data/`](../examples/data/)
   that counts them. A VCF with no SNP record left stops with an error.
 * **Biallelic sites only.** Every script stops if any SNP has more than one
   ALT allele (a multi-allelic indel is simply dropped). Filter first, e.g.
-  `bcftools view -m2 -M2 -v snps`.
+  `bcftools view -m2 -M2 -v snps`. Every script also stops if two SNP
+  records share CHROM and POS: a multi-allelic site split into biallelic
+  records (e.g. by `bcftools norm -m-`) would otherwise be counted as two
+  sites, with the other ALT allele coded as REF or missing. Join split sites
+  with `bcftools norm -m+` before the `bcftools view` filter above.
 * Genotypes in the `GT` field. The scripts are written for **haploid** calls
   (`0`, `1`, `.`). Diploid calls are accepted by `diversity.py`,
   `structure.py`, `network.py` and `ld_decay.py` (alternate-allele counts

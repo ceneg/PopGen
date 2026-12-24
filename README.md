@@ -109,7 +109,8 @@ All scripts print `--help`. Input formats are described in
 and the metadata is a tab-separated file with a `strain` column. Every script
 analyses SNPs only: indels, MNPs, `*` and symbolic alleles and records with
 `ALT = .` are dropped when the VCF is read (one warning gives their number),
-before the check for multi-allelic sites.
+before the check for multi-allelic sites (which also refuses a multi-allelic
+site split into several records at one position).
 
 **Output location.** `--out DIR/NAME` writes the tables to
 `DIR/results/NAME.*` and the figures to `DIR/results/png/` and

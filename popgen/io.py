@@ -32,6 +32,27 @@ def ensure_biallelic(callset: dict) -> None:
                 "Please provide a strictly biallelic VCF.")
 
 
+def ensure_unique_positions(callset: dict) -> None:
+    """
+    Exit if two records share CHROM and POS: a multi-allelic site split into
+    biallelic records (e.g. ``bcftools norm -m-``), or a duplicated record.
+    Such a site would be counted as several sites, and the split records code
+    the other ALT alleles as REF or missing.
+    """
+    if "variants/CHROM" not in callset or "variants/POS" not in callset:
+        return
+    sites = pd.DataFrame({"chrom": np.asarray(callset["variants/CHROM"]),
+                          "pos": np.asarray(callset["variants/POS"])})
+    dup = sites[sites.duplicated()].drop_duplicates()
+    if len(dup):
+        names = [f"{c}:{p}" for c, p in zip(dup["chrom"], dup["pos"])]
+        die(f"{len(dup)} positions have more than one SNP record ({_first(names)}): "
+            "multi-allelic sites split into biallelic records (e.g. by bcftools "
+            "norm -m-) or duplicated records. Join split sites with bcftools "
+            "norm -m+ and keep biallelic SNPs only (bcftools view -m2 -M2 -v snps), "
+            "or remove the duplicates.")
+
+
 def drop_non_snps(callset: dict) -> dict:
     """
     Keep only SNP records: drop indels, MNPs, ``*`` and symbolic alleles and
@@ -85,8 +106,9 @@ def read_vcf(vcf_file: str | Path, fields="*", require_gt: bool = True) -> tuple
 
     Args:
         vcf_file: VCF path (plain or gzip-compressed).
-        fields: scikit-allel fields to load (``variants/numalt`` and
-            ``variants/is_snp`` are added so that multi-allelic and non-SNP
+        fields: scikit-allel fields to load (``variants/numalt``,
+            ``variants/is_snp``, ``variants/CHROM`` and ``variants/POS`` are
+            added so that multi-allelic, split multi-allelic and non-SNP
             sites are always detected).
         require_gt: Exit if the VCF has no samples, or if genotypes were
             requested (``calldata/GT``) and the VCF has none.
@@ -96,13 +118,15 @@ def read_vcf(vcf_file: str | Path, fields="*", require_gt: bool = True) -> tuple
     """
     log.info(f"Reading VCF file {vcf_file}...")
     vcf_file = str(vcf_file)
-    # Read numalt and is_snp whenever variants are loaded, so every script
-    # refuses multi-allelic input and analyses SNPs only (a samples-only read
+    # Read numalt, is_snp, CHROM and POS whenever variants are loaded, so every
+    # script refuses multi-allelic input (also split into records at one
+    # position) and analyses SNPs only (a samples-only read
     # stays a header-only read)
     if fields != "*":
         fields = list(fields)
         if any(f != "samples" for f in fields):
-            for f in ("variants/numalt", "variants/is_snp"):
+            for f in ("variants/numalt", "variants/is_snp", "variants/CHROM",
+                      "variants/POS"):
                 if f not in fields:
                     fields.append(f)
     path = Path(vcf_file)
@@ -127,6 +151,8 @@ def read_vcf(vcf_file: str | Path, fields="*", require_gt: bool = True) -> tuple
             "indels, MNPs, '*' or symbolic alleles, or with no ALT).")
     if "variants/numalt" in callset:
         ensure_biallelic(callset)
+    # After the SNP filter: an indel at the position of a SNP is no duplicate
+    ensure_unique_positions(callset)
 
     samples = callset.get("samples", [])
     names = [str(x) for x in samples]

@@ -12,6 +12,18 @@ Results of the example data and of SNP-only VCFs are unchanged.
   indel stopped the run). A
   multi-allelic SNP still stops the run. A VCF with no SNP record left stops
   with a clear error (before: "pairs of samples share no called site").
+* All scripts **(stop on input that ran before)**: a VCF with two SNP
+  records at the same CHROM and POS stops with an error naming the
+  positions. A multi-allelic site split into biallelic records (e.g. by
+  `bcftools norm -m-`) passed the multi-allelic check record by record and
+  was analysed as several sites, with the other ALT allele coded as REF (or
+  missing). For example, two samples carrying different ALT alleles at a
+  site differed at two "sites" instead of one, which inflated pairwise
+  divergence and differences (diversity, structure tree and PCA, network).
+  It also added zero-distance pairs to the first LD bin, and in selection a
+  split record filled with missing calls (`bcftools norm --multi-overlaps .`)
+  could turn a carrier's codon into N, which removed it from the comparison. An indel at the position of a SNP is not a duplicate,
+  because it is dropped first.
 * `ld_decay.py`: pairwise r² are computed in blocks as BLAS matrix products,
   7.8–22× faster, with bit-identical r² and bins. Tip: on a shared machine,
   `OPENBLAS_NUM_THREADS=4` limits the BLAS threads, often at no loss of
