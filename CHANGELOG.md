@@ -4,6 +4,26 @@
 
 Results of the example data are unchanged.
 
+* `structure.py` **(results change for unstructured samples)**: DAPC also
+  scores k = 1 (one cluster at the global mean, the same Gaussian-mixture
+  BIC with penalty (d + 1) log n) and chooses it when its BIC is at most that
+  of every k = 2..10 k-means solution (before: k >= 2 always, so a single
+  panmictic population was split into two artificial clusters). With k = 1
+  the log reports "No population structure supported by BIC (k=1)", no LDA is
+  run, `PREFIX.dapc.tsv` has `DAPC1` = NaN and `cluster` = 1 for every
+  sample, and `PREFIX.dapc.clusters` is a figure with that note (no DAPC
+  metadata figures). Structured data, including the example, give the same k
+  as before.
+* `ld_decay.py`: the half-decay distance has a block-bootstrap 95%
+  confidence interval (200 replicates over genomic blocks, fixed seed),
+  logged, shaded in the plot and written with the distance to the new
+  `PREFIX.ld_decay.summary.tsv` (`half_decay_bp`, `half_decay_ci_low`,
+  `half_decay_ci_high`, ...). `PREFIX.ld_decay.tsv` is unchanged.
+* `network.py`: new opt-in `--scale-missing` scales each pair's differences
+  by (sites / sites called in both samples) for collapsing and the tree, so
+  samples with many missing calls are not pulled towards all others. Off by
+  default; results without it are unchanged.
+
 * `network.py` **(results change)**: samples are grouped by complete-linkage
   hierarchical clustering of their pairwise differences, cut at
   `--contract`, so every two members of a group differ at no more than

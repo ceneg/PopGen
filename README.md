@@ -13,7 +13,7 @@ independent and produces tables (TSV) and figures (PNG and SVG):
 | `scripts/diversity.py` | Pairwise divergence and pairwise differences between samples, with clustered heatmaps |
 | `scripts/structure.py` | PCA, DAPC (k-means clusters + LDA) and a UPGMA tree (Newick) |
 | `scripts/network.py` | Collapsing of near-identical genotypes and a minimum spanning tree with metadata pie charts |
-| `scripts/ld_decay.py` | Linkage disequilibrium (r²) decay with distance and half-decay distance |
+| `scripts/ld_decay.py` | Linkage disequilibrium (r²) decay with distance and half-decay distance (with a bootstrap 95% CI) |
 | `scripts/selection.py` | Nei–Gojobori dN/dS of each sample against the reference, per gene and genome-wide, drawn on a tree |
 | `scripts/recombination.py` | PhiPack recombination tests (PHI, NSS, Max χ²) per contig, Holm-adjusted |
 | `scripts/generate_citations.py` | Versions of the Python packages and programs each script uses |
@@ -100,7 +100,7 @@ python scripts/recombination.py --vcf examples/data/example.vcf --out example_ru
 The results appear in `example_run/results/`. Expected outcomes: DAPC finds the
 three simulated lineages (clusters of 8), dN/dS is close to 1 (the simulated
 mutations are random, i.e. neutral), LD falls to half its maximum at about
-6 kb, and PHI detects recombination on both contigs.
+6 kb (95% CI from about 4 kb to beyond the 10 kb window), and PHI detects recombination on both contigs.
 
 ## Usage
 
@@ -154,15 +154,18 @@ and does not depend on DAPC: with fewer than 4 genetically distinct samples
 DAPC is skipped with a warning (no `PREFIX.dapc.*` files).
 
 DAPC clusters the samples with k-means on the leading PCs, with the number of
-clusters k (2 to 10) chosen by BIC; the log names the chosen k and the
-cluster sizes. With k = 2 there is a single discriminant axis: the DAPC table
+clusters k (1 to 10) chosen by BIC; the log names the chosen k and the
+cluster sizes. k = 1 means that BIC supports no population structure: the
+log says so, no discriminant analysis is run, `PREFIX.dapc.tsv` has an empty
+`DAPC1` (`NaN`) and `cluster` 1 for every sample, `PREFIX.dapc.clusters` is
+a figure with that note, and no DAPC metadata figures are drawn. With k = 2 there is a single discriminant axis: the DAPC table
 has one column (`DAPC1`) and the DAPC figures are strip plots (with
 per-group densities in the `.annotated` figures) instead of scatter plots.
 
 ### network.py
 
 ```bash
-python scripts/network.py --vcf VCF [--meta META] [--contract N] [--distances K] [--diameter D] [--out PREFIX]
+python scripts/network.py --vcf VCF [--meta META] [--contract N] [--scale-missing] [--distances K] [--diameter D] [--out PREFIX]
 ```
 
 * `--contract N`: collapse samples into groups in which every two members
@@ -174,6 +177,12 @@ python scripts/network.py --vcf VCF [--meta META] [--contract N] [--distances K]
   order, S2 before S10), so the groups do not depend on the sample order in
   the VCF; groups are numbered G1, G2, ... by their first member in that
   order, which also represents the group in the tree.
+* `--scale-missing`: scale each pair's differences by (number of sites /
+  sites called in both samples) before collapsing and building the tree, so
+  a sample with many missing calls is not drawn closer to every other sample
+  (a sample called at half the sites otherwise has about half the
+  differences). `--contract` then applies to the scaled differences. Off by
+  default (raw differences at shared sites, as before).
 * `--distances K`: spring-layout node spacing (networkx `k`, default 1.0).
 * `--diameter D`: radius of the largest pie chart in layout units (default
   0.05).
@@ -195,9 +204,17 @@ Defaults: 10,000 bp window, 100 bp bins, at least 2 samples carrying the minor
 allele (`--min-samples`: the smaller of the number of called samples with the
 ALT allele and with the REF allele, so singletons of either allele are
 dropped), all variants. Writes binned mean r² (`PREFIX.ld_decay.tsv`: bin centre
-`dist`, mean `r2` and the number of SNP pairs `n_pairs`) and the decay plot;
-the half-decay distance (where the LOWESS curve falls to half of its own
-maximum) is logged.
+`dist`, mean `r2` and the number of SNP pairs `n_pairs`) and the decay plot.
+The half-decay distance (where the LOWESS curve falls to half of its own
+maximum) and its 95% confidence interval are logged, shaded in the plot and
+written to `PREFIX.ld_decay.summary.tsv` (one row: `half_decay_bp`,
+`half_decay_ci_low`, `half_decay_ci_high`, `max_r2_smoothed`,
+`bootstrap_replicates`, `bootstrap_blocks`, `block_bp`; `NA` where not
+estimated, `inf` for an upper bound beyond the window). The interval is a
+block bootstrap over genomic blocks (200 replicates, fixed seed, so it is
+reproducible; see [docs/methods.md](docs/methods.md)). It adds about 0.4 s
+with the default 100 bins and grows with the number of bins
+(`--window` / `--bin-size`).
 
 The pairwise r² of a window are computed in blocks of variants as BLAS matrix
 products (7.8–22× faster than one variant pair at a time, with bit-identical

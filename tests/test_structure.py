@@ -278,3 +278,51 @@ def test_run_dapc_two_clusters_plots_one_axis(st, tmp_path):
     for stem in ("dapc.clusters", "dapc.pop", "dapc.pop.annotated"):
         assert (tmp_path / "results" / "png" / f"ex.{stem}.png").exists()
         assert (tmp_path / "results" / "svg" / f"ex.{stem}.svg").exists()
+
+
+@pytest.mark.parametrize("n", [20, 30, 60])
+@pytest.mark.parametrize("seed", [0, 1, 2])
+def test_dapc_unstructured_population_gives_k1(st, n, seed):
+    """One panmictic population: BIC supports no structure (k = 1)."""
+    assert dapc_k(st, simulated_genotypes([n], seed=seed)) == 1
+
+
+def test_choose_dapc_clusters_one_blob(st):
+    rng = np.random.default_rng(4)
+    labels, k = st.choose_dapc_clusters(rng.normal(0, 1, (40, 4)))
+    assert k == 1
+    assert labels.tolist() == [0] * 40
+
+
+def test_single_cluster_bic_is_gaussian_bic(st):
+    """k = 1: -2 log L of one spherical Gaussian + (d + 1) log n."""
+    from scipy.stats import multivariate_normal
+
+    rng = np.random.default_rng(0)
+    x = rng.normal(0, 1, (12, 3))
+    var = ((x - x.mean(axis=0)) ** 2).sum() / (12 * 3)
+    log_lik = multivariate_normal(x.mean(axis=0), var * np.eye(3)).logpdf(x).sum()
+    expected = -2 * log_lik + (3 + 1) * np.log(12)
+    assert st.single_cluster_bic(x) == pytest.approx(expected)
+
+
+def test_run_dapc_unstructured_writes_one_cluster(st, tmp_path, caplog):
+    """k = 1: no LDA; dapc.tsv has cluster 1 and an empty DAPC1; a note figure."""
+    import pandas as pd
+    from sklearn.decomposition import PCA
+
+    g = simulated_genotypes([30], n_sites=1000, seed=5)
+    samples = [f"s{i}" for i in range(len(g))]
+    meta = pd.DataFrame({"pop": ["A"] * 30}, index=pd.Index(samples, name="strain"))
+    pca = PCA(n_components=10, random_state=42).fit(g)
+    paths = ensure_output_dirs(tmp_path / "ex")
+    with caplog.at_level("INFO", logger="structure"):
+        labels = st.run_dapc(pca, pca.transform(g), samples, meta, paths)
+    assert labels is not None and labels.tolist() == [0] * 30
+    assert "No population structure supported by BIC (k=1)" in caplog.text
+    dapc = pd.read_csv(tmp_path / "results" / "ex.dapc.tsv", sep="\t", index_col=0)
+    assert list(dapc.columns) == ["DAPC1", "cluster"]
+    assert list(dapc.index) == samples
+    assert dapc["DAPC1"].isna().all() and (dapc["cluster"] == 1).all()
+    for kind in ("png", "svg"):
+        assert (tmp_path / "results" / kind / f"ex.dapc.clusters.{kind}").exists()

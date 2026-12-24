@@ -175,3 +175,91 @@ def test_windowed_ld_int32_positions_do_not_overflow(ld):
     pos = np.array([100, 200, 300], dtype=np.int32)
     s, n = ld.calculate_windowed_ld(gn, pos, 2**31 - 1, bin_size=2**30)
     assert n.sum() == 3
+
+
+def decaying_blocks(n_blocks=40, n_bins=100, bin_size=100, seed=0):
+    """Per-block binned r2 sums and pair counts of an exponential LD decay."""
+    rng = np.random.default_rng(seed)
+    centres = np.arange(n_bins) * bin_size + bin_size / 2
+    block_n = rng.poisson(30, (n_blocks, n_bins))
+    mean = 0.05 + 0.6 * np.exp(-centres / 1500)
+    noise = rng.normal(0, 0.5, (n_blocks, n_bins)) * np.sqrt(block_n)
+    block_r2 = block_n * mean + noise
+    return np.clip(block_r2, 0, None), block_n
+
+
+def test_bootstrap_ci_brackets_half_decay_and_is_deterministic(ld):
+    block_r2, block_n = decaying_blocks()
+    estimate = ld.smoothed_half_decay(block_r2.sum(axis=0), block_n.sum(axis=0))[4]
+    # true curve: peak at the first bin centre (50 bp), half of it reached at
+    peak = 0.05 + 0.6 * np.exp(-50 / 1500)
+    true_half_decay = -1500 * np.log((peak / 2 - 0.05) / 0.6)
+    assert estimate == pytest.approx(true_half_decay, rel=0.1)
+    low, high, n_blocks = ld.bootstrap_half_decay(block_r2, block_n)
+    assert n_blocks == 40
+    assert low < estimate < high
+    assert np.isfinite(high) and high - low < estimate  # informative
+    assert ld.bootstrap_half_decay(block_r2, block_n) == (low, high, n_blocks)
+
+
+def test_bootstrap_ci_needs_two_blocks(ld):
+    block_r2, block_n = decaying_blocks(n_blocks=1)
+    low, high, n_blocks = ld.bootstrap_half_decay(block_r2, block_n)
+    assert np.isnan(low) and np.isnan(high) and n_blocks == 1
+
+
+def test_windowed_ld_block_sums_add_up_to_totals(ld):
+    rng = np.random.default_rng(3)
+    gn = rng.integers(0, 2, (120, 20))
+    gn[rng.random(gn.shape) < 0.05] = -1
+    pos = np.sort(rng.choice(np.arange(1, 20000), 120, replace=False))
+    s, n = ld.calculate_windowed_ld(gn, pos, 1000, 100)
+    s_b, n_b, block_r2, block_n = ld.calculate_windowed_ld(gn, pos, 1000, 100,
+                                                           block_bp=1500)
+    np.testing.assert_array_equal(s_b, s)  # totals unchanged
+    np.testing.assert_array_equal(n_b, n)
+    assert block_r2.shape == (-(-(pos[-1] - pos[0] + 1) // 1500), 10)
+    np.testing.assert_allclose(block_r2.sum(axis=0), s)
+    np.testing.assert_array_equal(block_n.sum(axis=0), n)
+
+
+def test_bootstrap_block_bp(ld):
+    assert ld.bootstrap_block_bp(10000, 50_000_000, 100) == 50000  # <= ~1000 blocks
+    assert ld.bootstrap_block_bp(10000, 5_000_000, 100) == 10000  # the window
+    assert ld.bootstrap_block_bp(10000, 50_000, 100) == 2500  # >= 20 blocks
+    assert ld.bootstrap_block_bp(10000, 500, 100) == 100  # >= one bin
+
+
+def test_summary_reports_half_decay_ci(ld, tmp_path, caplog):
+    import pandas as pd
+
+    from popgen.io import ensure_output_dirs
+
+    block_r2, block_n = decaying_blocks()
+    with caplog.at_level("INFO", logger="ld_decay"):
+        ld.plot_ld_decay(block_r2.sum(axis=0), block_n.sum(axis=0),
+                         ensure_output_dirs(tmp_path / "ld"), block_r2=block_r2,
+                         block_n=block_n, block_bp=2500)
+    assert "Half-decay distance 95% CI (block bootstrap" in caplog.text
+    summary = pd.read_csv(tmp_path / "results" / "ld.ld_decay.summary.tsv", sep="\t")
+    row = summary.iloc[0]
+    assert row["half_decay_ci_low"] < row["half_decay_bp"] < row["half_decay_ci_high"]
+    assert row["bootstrap_replicates"] == 200 and row["bootstrap_blocks"] == 40
+    table = pd.read_csv(tmp_path / "results" / "ld.ld_decay.tsv", sep="\t")
+    assert list(table.columns) == ["dist", "r2", "n_pairs"]  # schema unchanged
+
+
+def test_ld_decay_script_writes_summary(tmp_path):
+    import pandas as pd
+
+    from conftest import PROJECT_ROOT, run_script
+
+    vcf = PROJECT_ROOT / "examples" / "data" / "example.vcf"
+    result = run_script("ld_decay", tmp_path, "--vcf", vcf, "--out", tmp_path / "ld")
+    assert result.returncode == 0, result.stdout + result.stderr
+    summary = pd.read_csv(tmp_path / "results" / "ld.ld_decay.summary.tsv", sep="\t")
+    assert list(summary.columns) == [
+        "half_decay_bp", "half_decay_ci_low", "half_decay_ci_high",
+        "max_r2_smoothed", "bootstrap_replicates", "bootstrap_blocks", "block_bp"]
+    row = summary.iloc[0]
+    assert row["half_decay_ci_low"] <= row["half_decay_bp"]

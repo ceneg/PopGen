@@ -58,6 +58,29 @@ def natural_key(name) -> tuple:
     return [int(t) if t.isdigit() else t for t in re.split(r"(\d+)", text)], text
 
 
+def scale_missing_differences(diffs, compared, n_sites: int) -> np.ndarray:
+    """
+    Differences scaled to all ``n_sites`` sites: diffs * n_sites / compared,
+    i.e. the proportion of differing sites among those called in both
+    samples, times the number of sites (``--scale-missing``).
+
+    Raw counts shrink with missing data (a sample called at half the sites
+    has about half the differences), which pulls high-missingness samples
+    towards every other sample; the scaled counts do not.
+
+    Args:
+        diffs, compared: Differing and shared called sites, from
+            ``distance_matrices`` (condensed or square; every pair must
+            share a site, see ``require_shared_sites``).
+        n_sites: Number of variant sites.
+    """
+    diffs = np.asarray(diffs, dtype=float)
+    compared = np.asarray(compared, dtype=float)
+    scaled = np.zeros_like(diffs)
+    np.divide(diffs * n_sites, compared, out=scaled, where=compared > 0)
+    return scaled
+
+
 def collapse_sequences(
     names, diff_square: np.ndarray, threshold: int
 ) -> tuple[dict[str, str], list[int]]:
@@ -235,10 +258,19 @@ def main() -> None:
         type=non_negative_int,
         default=0,
         help="Collapse samples into groups whose members all differ at <= this "
-        "many sites (complete linkage; default 0)",
+        "many sites (scaled differences with --scale-missing; complete "
+        "linkage; default 0)",
     )
     add_out_argument(parser, required=False, default="msn")
     add_keep_filtered_argument(parser)
+    parser.add_argument(
+        "--scale-missing",
+        action="store_true",
+        help="Scale each pair's differences by (sites / sites called in both "
+        "samples) before collapsing and building the tree, so samples with "
+        "many missing calls are not drawn closer to all others (default: raw "
+        "counts of differences at shared sites)",
+    )
     parser.add_argument(
         "--distances",
         type=positive_float,
@@ -267,6 +299,10 @@ def main() -> None:
     report_call_rates(gt, samples)
     _, diffs, compared = distance_matrices(gt)
     require_shared_sites(compared, samples)
+    if args.scale_missing:
+        diffs = scale_missing_differences(diffs, compared, gt.shape[1])
+        log.info(f"Differences scaled to all {gt.shape[1]} sites "
+                 "(x sites / sites called in both samples; --scale-missing).")
     diff_square = squareform(diffs)
 
     cluster_map, reps = collapse_sequences(samples, diff_square, args.contract)

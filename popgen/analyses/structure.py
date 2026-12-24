@@ -1,7 +1,7 @@
 """
-Population structure: PCA, DAPC (k-means clusters, k = 2..10 chosen by the BIC
-of a Gaussian mixture, then LDA) and a UPGMA tree written as Newick (the tree
-input of selection.py).
+Population structure: PCA, DAPC (k-means clusters, k = 1..10 chosen by the BIC
+of a Gaussian mixture, then LDA; k = 1 means no supported structure) and a
+UPGMA tree written as Newick (the tree input of selection.py).
 """
 
 import argparse
@@ -54,6 +54,8 @@ ELLIPSE_N_STD = float(np.sqrt(chi2.ppf(0.95, df=2)))
 # DAPC: PCs kept up to this cumulative explained variance (adegenet advises
 # against retaining near-zero-variance PCs, which make LDA overfit)
 DAPC_PCA_VARIANCE = 0.9
+# k = 1 (one cluster at the global mean) is scored too, so an unstructured
+# population is not forced into two clusters; k-means starts at k = 2
 DAPC_MIN_K = 2
 DAPC_MAX_K = 10
 # Smallest cluster accepted; singleton/clonal clusters have no within-group
@@ -156,6 +158,10 @@ def kmeans_bic(coords: np.ndarray, centers: np.ndarray, labels: np.ndarray,
     every split even of a single Gaussian cloud, so its BIC keeps splitting
     clean clusters (2 populations gave k = 4..9 on simulated data).
 
+    k = 1 (one centre at the global mean, inertia the total sum of squares)
+    is the same formula: a single spherical Gaussian with penalty
+    (d + 1) log n.
+
     Args:
         coords: (n, d) points.
         centers: (k, d) k-means centroids.
@@ -172,14 +178,26 @@ def kmeans_bic(coords: np.ndarray, centers: np.ndarray, labels: np.ndarray,
     return float(-2 * log_lik + (k * d + k) * np.log(n))
 
 
+def single_cluster_bic(coords: np.ndarray) -> float:
+    """``kmeans_bic`` of k = 1: one cluster centred at the global mean."""
+    centre = coords.mean(axis=0, keepdims=True)
+    rss = float(((coords - centre) ** 2).sum())
+    return kmeans_bic(coords, centre, np.zeros(len(coords), dtype=int), rss)
+
+
 def choose_dapc_clusters(
     coords: np.ndarray, max_k: int = DAPC_MAX_K, min_size: int = DAPC_MIN_CLUSTER
 ) -> tuple[np.ndarray | None, int]:
     """
     K-means clustering for DAPC with k chosen by BIC (``kmeans_bic``; as in
     adegenet's find.clusters, but with the mixture likelihood), among
-    k = 2..max_k whose clusters all have at least ``min_size`` members.
-    If no k qualifies (e.g. lone outlier samples), k = 2 is used.
+    k = 1..max_k.
+
+    k = 1 (no population structure) is chosen when its BIC is at most that
+    of every k-means solution with k = 2..max_k, including those with a
+    cluster smaller than ``min_size``. Otherwise k is the best of the k >= 2
+    whose clusters all have at least ``min_size`` members; if none qualifies
+    (e.g. lone outlier samples), k = 2 is used.
 
     Args:
         coords: (n_samples, n_pcs) PCA coordinates.
@@ -187,23 +205,27 @@ def choose_dapc_clusters(
         min_size: Smallest acceptable cluster size.
 
     Returns:
-        tuple: (labels, k), or (None, 0) if there are fewer than 4 distinct
-        samples.
+        tuple: (labels, k), with all labels 0 for k = 1, or (None, 0) if
+        there are fewer than 4 distinct samples.
     """
     n_distinct = len(np.unique(np.round(coords, 10), axis=0))
     if n_distinct < 4:
         return None, 0
     best = (None, 0, np.inf)
     fallback = None
+    lowest_bic = np.inf  # of every k >= 2, small clusters or not
     for k in range(DAPC_MIN_K, min(max_k, n_distinct - 1) + 1):
         km = KMeans(n_clusters=k, n_init=10, random_state=42).fit(coords)
         if fallback is None:
             fallback = (km.labels_, k)
+        bic = kmeans_bic(coords, km.cluster_centers_, km.labels_, km.inertia_)
+        lowest_bic = min(lowest_bic, bic)
         if np.bincount(km.labels_).min() < min_size:
             continue
-        bic = kmeans_bic(coords, km.cluster_centers_, km.labels_, km.inertia_)
         if bic < best[2]:
             best = (km.labels_, k, bic)
+    if single_cluster_bic(coords) <= lowest_bic:
+        return np.zeros(len(coords), dtype=int), 1
     if best[0] is None:
         log.warning(f"Warning: no k gives clusters of >= {min_size} samples; "
                     f"using k = {DAPC_MIN_K}.")
@@ -386,6 +408,23 @@ def plot_dapc(coords, samples, meta, paths, groups=None) -> None:
                      density=False, legend_title=column)
 
 
+def plot_dapc_unstructured(samples, paths) -> None:
+    """
+    DAPC output for k = 1: ``dapc.tsv`` with an empty (NaN) DAPC1 and
+    cluster 1 for every sample, and a ``dapc.clusters`` figure that states
+    that no structure is supported (metadata plots are skipped).
+    """
+    df = pd.DataFrame({"DAPC1": np.nan, "cluster": 1},
+                      index=pd.Index(samples))
+    write_table(df, paths.table("dapc.tsv"), sep="\t")
+    fig, ax = plt.subplots(figsize=(8, 3))
+    ax.text(0.5, 0.5, f"No population structure supported by BIC (k = 1)\n"
+            f"all {len(samples)} samples in one cluster; no discriminant axes",
+            ha="center", va="center", fontsize=12, transform=ax.transAxes)
+    ax.axis("off")
+    save_figure(fig, paths, "dapc.clusters", bbox_inches="tight")
+
+
 def newick_label(name) -> str:
     """
     Newick tip label: quoted in single quotes (internal quotes doubled) if the
@@ -450,8 +489,10 @@ def plot_tree(dist_matrix: np.ndarray, samples, paths) -> None:
 
 def run_dapc(pca, pca_coords, samples, meta, paths):
     """
-    DAPC: k-means clusters on the leading PCs (k = 2..10 by BIC), then LDA
+    DAPC: k-means clusters on the leading PCs (k = 1..10 by BIC), then LDA
     (k - 1 discriminant axes, at most 2); writes the coordinates and plots.
+    For k = 1 (no structure supported) there is no LDA: every sample is in
+    cluster 1, written with an empty DAPC1, and a note figure is drawn.
     Never exits: when DAPC is impossible (fewer than 2 PCs, fewer than 4
     distinct samples, or LDA fails on degenerate clusters) it logs a WARNING
     and returns None.
@@ -476,6 +517,11 @@ def run_dapc(pca, pca_coords, samples, meta, paths):
         f"of variance), k = {n_clusters} clusters by BIC, "
         f"sizes {np.bincount(grp).tolist()}"
     )
+    if n_clusters == 1:
+        log.info("No population structure supported by BIC (k=1): all samples "
+                 "are in one cluster; no discriminant axes.")
+        plot_dapc_unstructured(samples, paths)
+        return grp
 
     # k clusters give at most k - 1 discriminant axes (1 for k = 2); the first
     # two are written and plotted

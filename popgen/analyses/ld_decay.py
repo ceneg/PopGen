@@ -1,7 +1,8 @@
 """
 Linkage disequilibrium decay: r^2 between variant pairs within a window,
 averaged in distance bins, smoothed with LOWESS, and the distance at which the
-smoothed curve falls to half of its maximum.
+smoothed curve falls to half of its maximum, with a block-bootstrap 95%
+confidence interval.
 """
 
 import argparse
@@ -28,6 +29,14 @@ from popgen.plotting import save_figure
 from popgen.runlog import setup_logging
 
 log = logging.getLogger("ld_decay")
+
+# Block bootstrap of the half-decay distance: fixed seed, so reruns agree
+BOOTSTRAP_REPLICATES = 200
+BOOTSTRAP_SEED = 42
+# Blocks are --window long, shortened to give at least MIN_BLOCKS blocks and
+# lengthened to give at most about MAX_BLOCKS (memory: blocks x bins)
+MIN_BLOCKS = 20
+MAX_BLOCKS = 1000
 
 
 def filter_variants_min_samples(
@@ -110,8 +119,8 @@ _BLOCK_ELEMENTS = 1 << 22
 
 def calculate_windowed_ld(
     gt, pos: np.ndarray, window_bp: int, bin_size: int = 100,
-    block_size: int = 512,
-) -> tuple[np.ndarray, np.ndarray]:
+    block_size: int = 512, block_bp: int | None = None,
+) -> tuple[np.ndarray, ...]:
     """
     Pairwise r^2 for variants within window_bp, accumulated into distance bins
     (memory stays proportional to the number of bins, not of pairs).
@@ -124,8 +133,15 @@ def calculate_windowed_ld(
     exact, so r^2 is bit-identical to ``pairwise_r2``; bins are accumulated
     row by row in the same order, so the totals are bit-identical too.
 
+    With ``block_bp``, every pair is also added to the genomic block of its
+    first variant, block b covering positions [pos[0] + b * block_bp,
+    pos[0] + (b + 1) * block_bp), for the bootstrap
+    (``bootstrap_half_decay``); the totals are unchanged.
+
     Returns:
-        tuple: (r2_sum, n_pairs) arrays indexed by bin.
+        tuple: (r2_sum, n_pairs) arrays indexed by bin; with ``block_bp``,
+        also (block_r2, block_n), (n_blocks, n_bins) arrays of the same sums
+        per block.
     """
     log.info(f"Calculating pairwise LD (window={window_bp} bp)...")
     gn = np.asarray(gt)
@@ -135,6 +151,11 @@ def calculate_windowed_ld(
     n_bins = max(1, -(-window_bp // bin_size))
     r2_sum = np.zeros(n_bins)
     n_pairs = np.zeros(n_bins, dtype=np.int64)
+    if block_bp is not None:
+        block_of = (pos - pos[0]) // int(block_bp) if len(pos) else pos
+        n_blocks = int(block_of[-1]) + 1 if len(pos) else 0
+        block_r2 = np.zeros((n_blocks, n_bins))
+        block_n = np.zeros((n_blocks, n_bins), dtype=np.int64)
 
     n_vars = len(pos)
     next_report = 1000
@@ -172,8 +193,13 @@ def calculate_windowed_ld(
             if not keep.any():
                 continue
             row_bins = bins[k, keep]
-            r2_sum += np.bincount(row_bins, weights=r2[k, keep], minlength=n_bins)
-            n_pairs += np.bincount(row_bins, minlength=n_bins)
+            row_r2 = np.bincount(row_bins, weights=r2[k, keep], minlength=n_bins)
+            row_n = np.bincount(row_bins, minlength=n_bins)
+            r2_sum += row_r2
+            n_pairs += row_n
+            if block_bp is not None:
+                block_r2[block_of[i0 + k]] += row_r2
+                block_n[block_of[i0 + k]] += row_n
 
         if i1 >= next_report and i1 < n_vars:
             log.info(f"Processed {i1}/{n_vars} variants...")
@@ -181,7 +207,20 @@ def calculate_windowed_ld(
         i0 = i1
 
     log.info("Calculation complete.")
+    if block_bp is not None:
+        return r2_sum, n_pairs, block_r2, block_n
     return r2_sum, n_pairs
+
+
+def bootstrap_block_bp(window_bp: int, total_span: int, bin_size: int) -> int:
+    """
+    Bootstrap block length: ``window_bp`` (pairs mostly stay within a block),
+    shortened to give at least MIN_BLOCKS blocks over ``total_span`` bp,
+    lengthened to give at most about MAX_BLOCKS, and at least ``bin_size``.
+    """
+    block = min(int(window_bp), -(-int(total_span) // MIN_BLOCKS))
+    block = max(block, -(-int(total_span) // MAX_BLOCKS), int(bin_size), 1)
+    return int(block)
 
 
 def half_decay_distance(x, y, half: float) -> float | None:
@@ -213,6 +252,72 @@ def smooth_lowess(x, y, frac: float = 0.1) -> tuple[np.ndarray, np.ndarray]:
     return z[:, 0], z[:, 1]
 
 
+def smoothed_half_decay(r2_sum, n_pairs, bin_size: int = 100):
+    """
+    Half-decay distance of binned r^2 sums: LOWESS (frac 0.1) of the bin
+    means, then the first distance after the maximum at which the smoothed
+    curve falls to half of its maximum.
+
+    Returns:
+        tuple: (binned table, sorted x, smoothed y, half of the smoothed
+        maximum, distance or None), or None if there are fewer than 3 bins.
+        The distance is None unless it lies in (0, last bin's upper edge).
+    """
+    binned = binned_means(r2_sum, n_pairs, bin_size)
+    if len(binned) < 3:
+        return None
+    sx, sy = smooth_lowess(binned["dist"], binned["r2"], frac=0.1)
+    half_r2 = float(sy.max()) / 2
+    dist = half_decay_distance(sx, sy, half_r2)
+    max_dist = binned["dist"].max() + bin_size / 2
+    if dist is not None and not 0 < dist < max_dist:
+        dist = None
+    return binned, sx, sy, half_r2, dist
+
+
+def bootstrap_half_decay(
+    block_r2, block_n, bin_size: int = 100,
+    n_boot: int = BOOTSTRAP_REPLICATES, seed: int = BOOTSTRAP_SEED,
+) -> tuple[float, float, int]:
+    """
+    Block-bootstrap 95% percentile interval of the half-decay distance.
+
+    Each replicate draws the genomic blocks with replacement, sums their
+    binned r^2 sums and pair counts, and repeats ``smoothed_half_decay``.
+    A replicate that does not decay within the window counts as infinitely
+    far, so the upper bound can be inf (LD extends beyond the window).
+
+    Args:
+        block_r2, block_n: (n_blocks, n_bins) per-block sums from
+            ``calculate_windowed_ld(..., block_bp=...)``.
+
+    Returns:
+        tuple: (low, high, number of blocks with pairs); (nan, nan, n) with
+        fewer than 2 such blocks.
+    """
+    block_r2 = np.asarray(block_r2, dtype=float)
+    block_n = np.asarray(block_n)
+    used = block_n.sum(axis=1) > 0
+    block_r2, block_n = block_r2[used], block_n[used]
+    n_blocks = len(block_n)
+    if n_blocks < 2:
+        return np.nan, np.nan, n_blocks
+    rng = np.random.default_rng(seed)
+    # Multiplicity of every block in every replicate
+    counts = rng.multinomial(n_blocks, np.full(n_blocks, 1 / n_blocks), size=n_boot)
+    rep_r2 = counts @ block_r2
+    rep_n = counts @ block_n
+    dists = np.full(n_boot, np.inf)
+    for b in range(n_boot):
+        result = smoothed_half_decay(rep_r2[b], rep_n[b], bin_size)
+        if result is not None and result[4] is not None:
+            dists[b] = result[4]
+    # Interpolating between two infinite order statistics gives inf - inf = nan
+    with np.errstate(invalid="ignore"):
+        low, high = np.nan_to_num(np.percentile(dists, [2.5, 97.5]), nan=np.inf)
+    return float(low), float(high), n_blocks
+
+
 def binned_means(r2_sum, n_pairs, bin_size: int = 100) -> pd.DataFrame:
     """
     Mean r^2 per non-empty bin, at the bin centre (columns dist, r2, n_pairs:
@@ -228,18 +333,25 @@ def binned_means(r2_sum, n_pairs, bin_size: int = 100) -> pd.DataFrame:
     )
 
 
-def plot_ld_decay(r2_sum, n_pairs, paths, bin_size: int = 100) -> None:
+def plot_ld_decay(r2_sum, n_pairs, paths, bin_size: int = 100,
+                  block_r2=None, block_n=None, block_bp=None) -> None:
     """
     Plot the binned mean r^2 with the half-decay distance of its LOWESS curve,
-    and write the binned values to ``<prefix>.ld_decay.tsv``.
+    and write the binned values to ``<prefix>.ld_decay.tsv`` and the
+    half-decay distance to ``<prefix>.ld_decay.summary.tsv``.
 
     The threshold is half of the smoothed curve's maximum, so one sparse bin
-    (few pairs, r^2 near 1) cannot lift it above the curve.
+    (few pairs, r^2 near 1) cannot lift it above the curve. With per-block
+    sums (``block_r2``, ``block_n``) and a finite half-decay distance, its
+    block-bootstrap 95% interval is logged, written and shaded.
     """
     log.info("Binning and plotting...")
 
     binned = binned_means(r2_sum, n_pairs, bin_size)
-    max_dist = binned["dist"].max() + bin_size / 2
+    summary = {"half_decay_bp": np.nan, "half_decay_ci_low": np.nan,
+               "half_decay_ci_high": np.nan, "max_r2_smoothed": np.nan,
+               "bootstrap_replicates": 0, "bootstrap_blocks": 0,
+               "block_bp": np.nan if block_bp is None else int(block_bp)}
 
     plt.figure(figsize=(10, 6))
 
@@ -252,21 +364,20 @@ def plot_ld_decay(r2_sum, n_pairs, paths, bin_size: int = 100) -> None:
         label="Mean $r^2$ (Binned)",
     )
 
-    if len(binned) < 3:
+    estimate = smoothed_half_decay(r2_sum, n_pairs, bin_size)
+    if estimate is None:
         log.info(f"Too few bins to smooth ({len(binned)}); no half-decay distance.")
     else:
-        sx, sy = smooth_lowess(binned["dist"], binned["r2"], frac=0.1)
-
-        max_r2 = float(sy.max())
-        half_r2 = max_r2 / 2
+        _, sx, sy, half_r2, intersect_dist = estimate
+        max_r2 = 2 * half_r2
+        summary["max_r2_smoothed"] = max_r2
         log.info(f"Maximum r^2: smoothed {max_r2:.3f}, raw bins "
                  f"{binned['r2'].max():.3f}")
 
-        intersect_dist = half_decay_distance(sx, sy, half_r2)
-
         plt.axhline(half_r2, color="blue", linestyle="--", alpha=0.7)
 
-        if intersect_dist is not None and 0 < intersect_dist < max_dist:
+        if intersect_dist is not None:
+            summary["half_decay_bp"] = intersect_dist
             plt.axvline(intersect_dist, color="blue", linestyle="--", alpha=0.7)
             plt.text(
                 intersect_dist,
@@ -276,6 +387,26 @@ def plot_ld_decay(r2_sum, n_pairs, paths, bin_size: int = 100) -> None:
                 fontweight="bold",
             )
             log.info(f"Half-decay distance: {intersect_dist:.0f} bp")
+            if block_r2 is not None:
+                low, high, n_blocks = bootstrap_half_decay(block_r2, block_n,
+                                                           bin_size)
+                summary["bootstrap_blocks"] = n_blocks
+                if np.isnan(low):
+                    log.info(f"Half-decay 95% CI not computed: pairs in "
+                             f"{n_blocks} genomic block(s), need >= 2.")
+                else:
+                    summary.update(half_decay_ci_low=low, half_decay_ci_high=high,
+                                   bootstrap_replicates=BOOTSTRAP_REPLICATES)
+                    high_text = (f"{high:.0f} bp" if np.isfinite(high)
+                                 else "beyond the window")
+                    log.info(
+                        f"Half-decay distance 95% CI (block bootstrap, "
+                        f"{BOOTSTRAP_REPLICATES} replicates of {n_blocks} "
+                        f"blocks of {block_bp} bp, seed {BOOTSTRAP_SEED}): "
+                        f"{low:.0f} bp - {high_text}"
+                    )
+                    plt.axvspan(low, min(high, binned["dist"].max() + bin_size / 2),
+                                color="blue", alpha=0.1)
         else:
             log.info(
                 "Smoothed curve does not decay to half of its maximum r^2 "
@@ -294,6 +425,8 @@ def plot_ld_decay(r2_sum, n_pairs, paths, bin_size: int = 100) -> None:
 
     write_table(binned[["dist", "r2", "n_pairs"]], paths.table("ld_decay.tsv"),
                 sep="\t", index=False)
+    write_table(pd.DataFrame([summary]), paths.table("ld_decay.summary.tsv"),
+                sep="\t", index=False, na_rep="NA")
 
 
 def main() -> None:
@@ -347,8 +480,13 @@ def main() -> None:
         log.info(f"Subsampled to {len(gn)} variants.")
 
     # Pairs are formed within each contig only (contigs in VCF order)
+    by_contig = contig_rows(chrom, pos, "error")
+    total_span = sum(int(pos[rows][-1]) - int(pos[rows][0]) + 1
+                     for rows in by_contig.values() if len(rows))
+    block_bp = bootstrap_block_bp(args.window, total_span, args.bin_size)
     r2_sum, n_pairs = None, None
-    for c, rows in contig_rows(chrom, pos, "error").items():
+    block_r2, block_n = [], []
+    for c, rows in by_contig.items():
         c_gt = gn[rows]
         c_pos = pos[rows]
 
@@ -356,13 +494,18 @@ def main() -> None:
             continue
 
         log.info(f"Processing Chromosome {c} ({len(c_pos)} variants)...")
-        s, n = calculate_windowed_ld(c_gt, c_pos, args.window, args.bin_size)
+        s, n, b_r2, b_n = calculate_windowed_ld(c_gt, c_pos, args.window,
+                                                args.bin_size, block_bp=block_bp)
+        block_r2.append(b_r2)
+        block_n.append(b_n)
         r2_sum = s if r2_sum is None else r2_sum + s
         n_pairs = n if n_pairs is None else n_pairs + n
 
     if n_pairs is not None and n_pairs.sum():
         log.info(f"Total pairs calculated: {n_pairs.sum()}")
-        plot_ld_decay(r2_sum, n_pairs, paths, args.bin_size)
+        plot_ld_decay(r2_sum, n_pairs, paths, args.bin_size,
+                      block_r2=np.vstack(block_r2), block_n=np.vstack(block_n),
+                      block_bp=block_bp)
     else:
         log.info("No LD pairs found.")
 

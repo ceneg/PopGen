@@ -200,3 +200,53 @@ def test_bad_metadata_exits_before_output(tmp_path):
                         "--out", tmp_path / "net")
     assert result.returncode == 1, result.stdout + result.stderr
     assert not [p for p in (tmp_path / "results").rglob("*") if p.is_file()]
+
+
+def test_scale_missing_restores_proportional_distance(net):
+    """A sample called at half the sites: raw differences halve, scaled do not."""
+    from popgen.genotypes import distance_matrices
+
+    n_sites = 100
+    ref = np.zeros(n_sites, dtype=int)
+    full = ref.copy()
+    full[:20] = 1  # 20 differences from ref, all called
+    half = full.copy()
+    half[1::2] = -1  # same haplotype, 50% missing
+    g = np.vstack([ref, full, half])
+    _, diffs, compared = distance_matrices(g)
+    # condensed order: (ref, full), (ref, half), (full, half)
+    assert diffs.tolist() == [20, 10, 0]
+    scaled = net.scale_missing_differences(diffs, compared, n_sites)
+    np.testing.assert_allclose(scaled, [20, 20, 0])
+    np.testing.assert_allclose(scaled / n_sites, diffs / compared)  # proportions
+
+
+def two_sample_vcf(path):
+    """a: all REF; c: ALT at 4 of 20 sites, but missing at 10 (2 ALT seen)."""
+    header = (
+        "##fileformat=VCFv4.2\n"
+        '##FORMAT=<ID=GT,Number=1,Type=String,Description="Genotype">\n'
+        "#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\tFORMAT\ta\tc\n"
+    )
+    c = ["1"] * 4 + ["0"] * 16
+    for i in (2, 3, *range(10, 18)):
+        c[i] = "."
+    body = "".join(f"c1\t{10 * (i + 1)}\t.\tA\tC\t.\tPASS\t.\tGT\t0\t{c[i]}\n"
+                   for i in range(20))
+    path.write_text(header + body)
+    return path
+
+
+@pytest.mark.parametrize("scale, expected", [
+    (False, "#G1\na\nc\n\n"),  # 2 raw differences <= --contract 2
+    (True, "#G1\na\n\n#G2\nc\n\n"),  # 2 x 20 / 10 = 4 scaled differences
+])
+def test_scale_missing_flag_changes_collapsing(tmp_path, scale, expected):
+    from conftest import run_script
+
+    vcf = two_sample_vcf(tmp_path / "miss.vcf")
+    args = ["--vcf", vcf, "--contract", "2", "--out", tmp_path / "net"]
+    result = run_script("network", tmp_path, *args, *(["--scale-missing"] * scale))
+    assert result.returncode == 0, result.stdout + result.stderr
+    summary = (tmp_path / "results" / "net.genotype_summary.txt").read_text()
+    assert summary == expected
