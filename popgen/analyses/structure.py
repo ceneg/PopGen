@@ -1,6 +1,7 @@
 """
-Population structure: PCA, DAPC (k-means clusters chosen by BIC, then LDA) and
-a UPGMA tree written as Newick (the tree input of selection.py).
+Population structure: PCA, DAPC (k-means clusters, k = 2..10 chosen by the BIC
+of a Gaussian mixture, then LDA) and a UPGMA tree written as Newick (the tree
+input of selection.py).
 """
 
 import argparse
@@ -17,12 +18,13 @@ import seaborn as sns
 from matplotlib.patches import Ellipse
 from scipy.cluster.hierarchy import ClusterNode, dendrogram, linkage, to_tree
 from scipy.spatial.distance import squareform
+from scipy.special import logsumexp
 from scipy.stats import chi2
 from sklearn.cluster import KMeans
 from sklearn.decomposition import PCA
 from sklearn.discriminant_analysis import LinearDiscriminantAnalysis
 
-from popgen.cli import add_out_argument
+from popgen.cli import add_keep_filtered_argument, add_out_argument
 from popgen.genotypes import (
     alt_allele_counts,
     distance_matrices,
@@ -52,6 +54,7 @@ ELLIPSE_N_STD = float(np.sqrt(chi2.ppf(0.95, df=2)))
 # DAPC: PCs kept up to this cumulative explained variance (adegenet advises
 # against retaining near-zero-variance PCs, which make LDA overfit)
 DAPC_PCA_VARIANCE = 0.9
+DAPC_MIN_K = 2
 DAPC_MAX_K = 10
 # Smallest cluster accepted; singleton/clonal clusters have no within-group
 # variance and make the discriminant axes degenerate
@@ -138,14 +141,45 @@ def dapc_n_pcs(explained_variance_ratio: np.ndarray, n_samples: int) -> int:
     return int(np.clip(n, 2, max(2, n_samples // 3)))
 
 
+def kmeans_bic(coords: np.ndarray, centers: np.ndarray, labels: np.ndarray,
+               inertia: float) -> float:
+    """
+    BIC of a k-means solution, scored as a Gaussian mixture: k spherical
+    components with the k-means centroids, one shared variance
+    sigma^2 = RSS / (n d) (its maximum-likelihood value) and the cluster
+    fractions as weights.
+
+    BIC = -2 log L + (k d + k) log n, for k d centroid coordinates, k - 1
+    weights and one variance. The likelihood is the mixture (soft) one,
+    log L = sum_i log sum_j w_j N(x_i; c_j, sigma^2 I). The hard-assignment
+    (classification) likelihood of k-means, n d log(RSS / (n d)), rises with
+    every split even of a single Gaussian cloud, so its BIC keeps splitting
+    clean clusters (2 populations gave k = 4..9 on simulated data).
+
+    Args:
+        coords: (n, d) points.
+        centers: (k, d) k-means centroids.
+        labels: (n,) cluster of every point.
+        inertia: k-means residual sum of squares.
+    """
+    n, d = coords.shape
+    k = len(centers)
+    var = max(inertia, 1e-300) / (n * d)
+    weights = np.bincount(labels, minlength=k) / n
+    sq_dist = ((coords[:, None, :] - centers[None, :, :]) ** 2).sum(axis=2)
+    log_lik = (logsumexp(np.log(weights)[None, :] - sq_dist / (2 * var), axis=1).sum()
+               - n * d / 2 * np.log(2 * np.pi * var))
+    return float(-2 * log_lik + (k * d + k) * np.log(n))
+
+
 def choose_dapc_clusters(
     coords: np.ndarray, max_k: int = DAPC_MAX_K, min_size: int = DAPC_MIN_CLUSTER
 ) -> tuple[np.ndarray | None, int]:
     """
-    K-means clustering for DAPC with k chosen by BIC (as in adegenet's
-    find.clusters), among k = 3..max_k whose clusters all have at least
-    ``min_size`` members. If no k qualifies (e.g. lone outlier samples),
-    k = 3 is used.
+    K-means clustering for DAPC with k chosen by BIC (``kmeans_bic``; as in
+    adegenet's find.clusters, but with the mixture likelihood), among
+    k = 2..max_k whose clusters all have at least ``min_size`` members.
+    If no k qualifies (e.g. lone outlier samples), k = 2 is used.
 
     Args:
         coords: (n_samples, n_pcs) PCA coordinates.
@@ -156,23 +190,23 @@ def choose_dapc_clusters(
         tuple: (labels, k), or (None, 0) if there are fewer than 4 distinct
         samples.
     """
-    n = len(coords)
     n_distinct = len(np.unique(np.round(coords, 10), axis=0))
+    if n_distinct < 4:
+        return None, 0
     best = (None, 0, np.inf)
     fallback = None
-    for k in range(3, min(max_k, n_distinct - 1) + 1):
+    for k in range(DAPC_MIN_K, min(max_k, n_distinct - 1) + 1):
         km = KMeans(n_clusters=k, n_init=10, random_state=42).fit(coords)
         if fallback is None:
             fallback = (km.labels_, k)
         if np.bincount(km.labels_).min() < min_size:
             continue
-        bic = n * np.log(max(km.inertia_, 1e-300) / n) + k * np.log(n)
+        bic = kmeans_bic(coords, km.cluster_centers_, km.labels_, km.inertia_)
         if bic < best[2]:
             best = (km.labels_, k, bic)
-    if best[0] is None and fallback is not None:
-        log.warning(
-            f"Warning: no k gives clusters of >= {min_size} samples; using k = 3."
-        )
+    if best[0] is None:
+        log.warning(f"Warning: no k gives clusters of >= {min_size} samples; "
+                    f"using k = {DAPC_MIN_K}.")
         return fallback
     return best[0], best[1]
 
@@ -278,21 +312,78 @@ def plot_pca(coords, samples, meta, paths) -> None:
     plot_by_metadata(df, "PC1", "PC2", meta, paths, "pca", "PCA")
 
 
+def strip_groups(df, x, hue, color_map, paths, stem, title=None, density=True,
+                 legend_title=None):
+    """
+    One-dimensional counterpart of ``scatter_groups`` (DAPC with one
+    discriminant axis, k = 2): one row of jittered points per group, with a
+    density curve per group of at least two distinct values above it
+    (if ``density``); saved as ``<stem>.png/svg``.
+    """
+    order = list(color_map)
+    if density:
+        fig, (ax_d, ax) = plt.subplots(
+            2, 1, figsize=(12, 7), sharex=True, gridspec_kw={"height_ratios": [2, 1]}
+        )
+        for val, col in color_map.items():
+            sub = df.loc[df[hue] == val, x]
+            if val != UNKNOWN and sub.nunique() > 1:
+                sns.kdeplot(x=sub, ax=ax_d, color=col, fill=True, alpha=0.3,
+                            warn_singular=False)
+        ax_d.set_ylabel("Density")
+        legend_ax = ax_d
+    else:
+        fig, ax = plt.subplots(figsize=(12, 4))
+        legend_ax = ax
+    rng = np.random.default_rng(42)  # reproducible jitter
+    row = df[hue].map({v: i for i, v in enumerate(order)}).to_numpy(dtype=float)
+    ax.scatter(df[x], row + rng.uniform(-0.25, 0.25, len(df)),
+               c=[color_map[v] for v in df[hue]], alpha=0.6, s=30)
+    ax.set_yticks(range(len(order)), [str(v) for v in order])
+    ax.set_ylim(len(order) - 0.5, -0.5)
+    ax.set_xlabel(x)
+    add_category_legend(legend_ax, color_map, legend_title or hue)
+    if title:
+        legend_ax.set_title(title)
+    fig.tight_layout(rect=[0, 0, 0.85, 1])
+    save_figure(fig, paths, stem, bbox_inches="tight")
+
+
 def plot_dapc(coords, samples, meta, paths, groups=None) -> None:
-    """Write the DAPC coordinates and plot them by cluster and metadata column."""
-    df = pd.DataFrame(coords, columns=["DAPC1", "DAPC2"], index=samples)
+    """
+    Write the DAPC coordinates and plot them by cluster and metadata column:
+    scatter plots of DAPC1 vs DAPC2, or strip and density plots of DAPC1 when
+    there is one discriminant axis (k = 2).
+    """
+    cols = [f"DAPC{i + 1}" for i in range(coords.shape[1])]
+    df = pd.DataFrame(coords, columns=cols, index=samples)
     write_table(df, paths.table("dapc.tsv"), sep="\t")
 
     if groups is not None:
         unique_grps = np.unique(groups)
         palette = sns.color_palette("tab20", len(unique_grps))
         grp_colors = dict(zip(unique_grps, palette))
-        scatter_groups(
-            df.assign(_group=groups), "DAPC1", "DAPC2", "_group", grp_colors,
-            paths, "dapc.clusters", label_centroids=False, legend_title="Group",
-        )
+    if len(cols) >= 2:
+        if groups is not None:
+            scatter_groups(
+                df.assign(_group=groups), "DAPC1", "DAPC2", "_group", grp_colors,
+                paths, "dapc.clusters", label_centroids=False, legend_title="Group",
+            )
+        plot_by_metadata(df, "DAPC1", "DAPC2", meta, paths, "dapc", "DAPC")
+        return
 
-    plot_by_metadata(df, "DAPC1", "DAPC2", meta, paths, "dapc", "DAPC")
+    if groups is not None:
+        strip_groups(df.assign(_group=groups), "DAPC1", "_group", grp_colors, paths,
+                     "dapc.clusters", legend_title="Group")
+    file_names = safe_names(meta.columns)
+    for column in meta.columns:
+        data = df[["DAPC1"]].assign(_category=categories(meta[column]).to_numpy())
+        color_map = category_colors(meta[column])
+        stem = f"dapc.{file_names[column]}"
+        strip_groups(data, "DAPC1", "_category", color_map, paths, f"{stem}.annotated",
+                     title=f"DAPC - {column} (with densities)", legend_title=column)
+        strip_groups(data, "DAPC1", "_category", color_map, paths, stem,
+                     density=False, legend_title=column)
 
 
 def newick_label(name) -> str:
@@ -359,10 +450,11 @@ def plot_tree(dist_matrix: np.ndarray, samples, paths) -> None:
 
 def run_dapc(pca, pca_coords, samples, meta, paths):
     """
-    DAPC: k-means clusters on the leading PCs (k by BIC), then LDA; writes the
-    coordinates and plots. Never exits: when DAPC is impossible (fewer than 2
-    PCs, fewer than 4 distinct samples, or LDA fails on degenerate clusters)
-    it logs a WARNING and returns None.
+    DAPC: k-means clusters on the leading PCs (k = 2..10 by BIC), then LDA
+    (k - 1 discriminant axes, at most 2); writes the coordinates and plots.
+    Never exits: when DAPC is impossible (fewer than 2 PCs, fewer than 4
+    distinct samples, or LDA fails on degenerate clusters) it logs a WARNING
+    and returns None.
 
     Returns:
         The cluster labels, or None if DAPC was skipped.
@@ -385,8 +477,12 @@ def run_dapc(pca, pca_coords, samples, meta, paths):
         f"sizes {np.bincount(grp).tolist()}"
     )
 
+    # k clusters give at most k - 1 discriminant axes (1 for k = 2); the first
+    # two are written and plotted
+    n_axes = min(n_clusters - 1, n_pcs, 2)
     # Shrinkage keeps the within-group covariance invertible for tight clusters
-    lda = LinearDiscriminantAnalysis(n_components=2, solver="eigen", shrinkage="auto")
+    lda = LinearDiscriminantAnalysis(n_components=n_axes, solver="eigen",
+                                     shrinkage="auto")
     try:
         dapc_coords = lda.fit_transform(dapc_input, grp)
     except (np.linalg.LinAlgError, ValueError) as e:  # e.g. clonal clusters
@@ -403,11 +499,13 @@ def main() -> None:
     parser.add_argument("--vcf", required=True, help="Input VCF file")
     parser.add_argument("--meta", required=True, help="Metadata file")
     add_out_argument(parser)
+    add_keep_filtered_argument(parser)
     args = parser.parse_args()
     setup_logging("structure", args)
 
     paths = ensure_output_dirs(args.out)
-    samples, gt_array, _ = read_vcf(args.vcf, fields=["samples", "calldata/GT"])
+    samples, gt_array, _ = read_vcf(args.vcf, fields=["samples", "calldata/GT"],
+                                    keep_filtered=args.keep_filtered)
     meta = load_metadata(args.meta, samples)
     safe_names(meta.columns)  # exits now if two columns give one file name
 

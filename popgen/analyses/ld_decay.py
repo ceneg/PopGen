@@ -15,8 +15,14 @@ import numpy as np
 import pandas as pd
 import statsmodels.api as sm
 
-from popgen.cli import add_out_argument, fraction, non_negative_int, positive_int
-from popgen.genotypes import alt_allele_counts, contig_rows
+from popgen.cli import (
+    add_keep_filtered_argument,
+    add_out_argument,
+    fraction,
+    non_negative_int,
+    positive_int,
+)
+from popgen.genotypes import alt_allele_counts, contig_rows, ploidy_kind
 from popgen.io import ensure_output_dirs, read_vcf, write_table
 from popgen.plotting import save_figure
 from popgen.runlog import setup_logging
@@ -28,19 +34,31 @@ def filter_variants_min_samples(
     gt, min_samples: int = 2, missing_threshold: float = 0.1
 ) -> tuple[np.ndarray, np.ndarray]:
     """
-    Keep variants carried by at least ``min_samples`` samples and with at most
-    ``missing_threshold`` missing calls.
+    Keep variants whose minor allele is carried by at least ``min_samples``
+    called samples and with at most ``missing_threshold`` missing calls.
+
+    The minor-allele carrier count is min(ALT carriers, REF carriers) among
+    the called samples: an ALT carrier has at least one ALT allele, a REF
+    carrier at least one REF allele (a diploid heterozygote counts for both).
+    So a site with one REF sample among nine ALT samples is a singleton,
+    like one ALT sample among nine REF samples.
 
     Returns:
         tuple: (boolean keep mask, (n_variants, n_samples) allele counts from
         ``genotypes.alt_allele_counts``, -1 = missing).
     """
     gn = alt_allele_counts(gt)
-    pass_min_samples = (gn > 0).sum(axis=1) >= min_samples
-    pass_missing = (gn < 0).mean(axis=1) <= missing_threshold
+    called = gn >= 0
+    g = np.asarray(gt)
+    ploidy = 1 if ploidy_kind(g) == "haploid" else g.shape[2]  # max ALT count
+    alt_carriers = (gn > 0).sum(axis=1)
+    ref_carriers = (called & (gn < ploidy)).sum(axis=1)
+    pass_min_samples = np.minimum(alt_carriers, ref_carriers) >= min_samples
+    pass_missing = (~called).mean(axis=1) <= missing_threshold
 
     keep = pass_min_samples & pass_missing
-    log.info(f"Filtering: Min Samples >= {min_samples}, Missing <= {missing_threshold}")
+    log.info(f"Filtering: minor-allele carriers >= {min_samples}, "
+             f"missing <= {missing_threshold}")
     log.info(f"Kept {np.sum(keep)} out of {len(keep)} variants.")
 
     return keep, gn
@@ -282,6 +300,7 @@ def main() -> None:
     parser = argparse.ArgumentParser(description="Calculate and visualize LD decay.")
     parser.add_argument("--vcf", required=True, help="Input VCF")
     add_out_argument(parser)
+    add_keep_filtered_argument(parser)
     parser.add_argument(
         "--window", type=positive_int, default=10000,
         help="Max distance (bp) for LD calculation",
@@ -291,7 +310,9 @@ def main() -> None:
     )
     parser.add_argument(
         "--min-samples", type=non_negative_int, default=2,
-        help="Min samples with non-ref allele",
+        help="Min number of called samples carrying the minor allele, i.e. "
+        "min(samples with ALT, samples with REF) (default 2: drops singletons "
+        "of either allele)",
     )
     parser.add_argument(
         "--subset",
@@ -305,9 +326,12 @@ def main() -> None:
 
     paths = ensure_output_dirs(args.out)
     samples, gt_array, callset = read_vcf(
-        args.vcf, fields=["samples", "calldata/GT", "variants/POS", "variants/CHROM"]
+        args.vcf, fields=["samples", "calldata/GT", "variants/POS", "variants/CHROM"],
+        keep_filtered=args.keep_filtered,
     )
 
+    # Unsorted input is an error whether or not its variants pass the filters
+    contig_rows(callset["variants/CHROM"], callset["variants/POS"], "error")
     keep, gn = filter_variants_min_samples(gt_array, args.min_samples)
     gn = gn[keep]
     pos = callset["variants/POS"][keep]

@@ -53,3 +53,13 @@ def add_out_argument(
         help="Output prefix DIR/NAME: files are written to DIR/results/NAME.*"
         + (f" (default {default})" if default else ""),
     )
+
+
+def add_keep_filtered_argument(parser: argparse.ArgumentParser) -> None:
+    """Add ``--keep-filtered`` (keep VCF records that failed a FILTER)."""
+    parser.add_argument(
+        "--keep-filtered",
+        action="store_true",
+        help="Keep VCF records whose FILTER is not PASS or '.' (by default "
+        "they are dropped, with one warning)",
+    )

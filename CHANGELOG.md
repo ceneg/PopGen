@@ -2,7 +2,32 @@
 
 ## Unreleased
 
-Results of the example data and of SNP-only VCFs are unchanged.
+Results of the example data are unchanged.
+
+* All scripts **(results change for VCFs with failed FILTERs)**: records
+  whose FILTER is neither `PASS` nor `.` (e.g. `LowQual`) are dropped when
+  the VCF is read, with one warning that counts them by FILTER value
+  (before: every record was analysed). `--keep-filtered` keeps them. The
+  FILTER column is read directly, as scikit-allel reports `.` like a failed
+  filter and sees only filters declared in `##FILTER` header lines.
+* `structure.py` **(results change)**: DAPC tries k = 2..10 clusters (before:
+  3..10, so two populations could never be found) and scores each k-means
+  solution by the BIC of a Gaussian mixture with the k-means centroids, one
+  shared variance and the cluster fractions as weights, with penalty
+  (k d + k) log n for d retained PCs (before: n log(RSS/n) + k log n). The
+  old score ranks k exactly like the hard-assignment Gaussian likelihood,
+  which rewards every split: on simulated data two populations gave k = 3..9
+  and three gave k = 3..6. The new score found 2, 3, 4 and 5 simulated
+  populations exactly (F_ST >= 0.2; with weak structure, F_ST = 0.05, it
+  can underestimate k). With k = 2 there is one discriminant axis:
+  `PREFIX.dapc.tsv` has only `DAPC1`, and the DAPC figures are strip plots
+  (with per-group densities in the `.annotated` figures) instead of scatter
+  plots.
+* `ld_decay.py` **(results change)**: `--min-samples` counts the carriers of
+  the minor allele, min(samples with ALT, samples with REF) among the
+  called samples (before: only ALT carriers, so a REF singleton such as 9
+  ALT / 1 REF passed `--min-samples 2`). An unsorted VCF now stops even if
+  none of its variants passes the filters.
 
 * All scripts **(results change for VCFs with non-SNP records)**: records
   that are not SNPs (indels, MNPs, `*` and symbolic alleles, and records with

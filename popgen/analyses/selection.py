@@ -29,7 +29,7 @@ from popgen.dnds import (
     pairwise_counts_from_changes,
     reference_totals,
 )
-from popgen.cli import add_out_argument, positive_int
+from popgen.cli import add_keep_filtered_argument, add_out_argument, positive_int
 from popgen.genotypes import contig_rows, haploid_alleles
 from popgen.io import ensure_output_dirs, read_vcf, safe_name, write_table
 from popgen.plotting import save_figure
@@ -159,7 +159,8 @@ def parse_gff(gff_path: str) -> dict[str, list[dict]]:
         die(f"could not parse the GFF: {e}")
 
 
-def reconstruct_genomes_from_vcf(vcf_path: str, ref_genome: dict[str, str]) -> tuple:
+def reconstruct_genomes_from_vcf(vcf_path: str, ref_genome: dict[str, str],
+                                 keep_filtered: bool = False) -> tuple:
     """
     Collect the SNPs needed to reconstruct each sample's coding sequences.
 
@@ -183,6 +184,7 @@ def reconstruct_genomes_from_vcf(vcf_path: str, ref_genome: dict[str, str]) -> t
             "variants/ALT",
             "variants/REF",
         ],
+        keep_filtered=keep_filtered,
     )
 
     gt_hap = haploid_alleles(gt, "first")  # Haploid, or first allele (warned)
@@ -699,6 +701,7 @@ def main() -> None:
     parser.add_argument("--fasta", required=True, help="Reference FASTA")
     parser.add_argument("--nwk", required=True, help="Newick tree")
     add_out_argument(parser)
+    add_keep_filtered_argument(parser)
     parser.add_argument(
         "--jobs", type=positive_int, default=default_jobs(),
         help="Worker processes (default: available CPUs minus one)",
@@ -714,7 +717,8 @@ def main() -> None:
     ref_genome = load_reference_genome(args.fasta)
     genes = parse_gff(args.gff)
 
-    genomes_data = reconstruct_genomes_from_vcf(args.vcf, ref_genome)
+    genomes_data = reconstruct_genomes_from_vcf(args.vcf, ref_genome,
+                                                args.keep_filtered)
     n_genes = len(genes)
     gff_contigs = dict.fromkeys(c[0]["chrom"] for c in genes.values())
     genes = genes_in_vcf_region(genes, genomes_data[0])

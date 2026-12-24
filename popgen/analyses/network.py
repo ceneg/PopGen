@@ -18,7 +18,12 @@ import pandas as pd
 from networkx.algorithms.tree import minimum_spanning_tree as nx_mst
 from scipy.spatial.distance import squareform
 
-from popgen.cli import add_out_argument, non_negative_int, positive_float
+from popgen.cli import (
+    add_keep_filtered_argument,
+    add_out_argument,
+    non_negative_int,
+    positive_float,
+)
 from popgen.genotypes import (
     alt_allele_counts,
     distance_matrices,
@@ -214,6 +219,7 @@ def main() -> None:
         help="Collapse samples differing at <= this many sites (default 0)",
     )
     add_out_argument(parser, required=False, default="msn")
+    add_keep_filtered_argument(parser)
     parser.add_argument(
         "--distances",
         type=positive_float,
@@ -230,7 +236,8 @@ def main() -> None:
     setup_logging("network", args)
 
     paths = ensure_output_dirs(args.out)
-    samples, gt_array, _ = read_vcf(args.vcf, fields=["samples", "calldata/GT"])
+    samples, gt_array, _ = read_vcf(args.vcf, fields=["samples", "calldata/GT"],
+                                    keep_filtered=args.keep_filtered)
     if args.meta:  # validated before any work or output (B11)
         meta = load_metadata(args.meta, samples)
         safe_names(meta.columns)

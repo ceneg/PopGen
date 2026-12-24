@@ -83,6 +83,31 @@ def test_filter_variants_haploid_and_diploid(ld):
     assert gn[0, 0] == 2 and gn[2, 9] == -1
 
 
+def test_min_samples_counts_minor_allele_carriers(ld):
+    """A REF singleton (9 ALT, 1 REF) is as rare as an ALT singleton."""
+    hap = np.zeros((6, 10), dtype=int)
+    hap[0, 1:] = 1  # 9 ALT, 1 REF: REF singleton, dropped (kept in 1.11)
+    hap[1, 2:] = 1  # 8 ALT, 2 REF: kept
+    hap[2, :1] = 1  # 1 ALT, 9 REF: ALT singleton, dropped
+    hap[3, :2] = 1  # 2 ALT, 8 REF: kept
+    hap[4, :] = 1  # monomorphic ALT: dropped
+    hap[5, 2:] = 1  # 8 ALT, 1 REF, 1 missing: one REF among the called, dropped
+    hap[5, 0] = -1
+    g = np.stack([hap, np.full_like(hap, -1)], axis=2)  # haploid "x/."
+    keep, _ = ld.filter_variants_min_samples(g, 2, 0.1)
+    np.testing.assert_array_equal(keep, [False, True, False, True, False, False])
+    keep, _ = ld.filter_variants_min_samples(g, 1, 0.1)
+    np.testing.assert_array_equal(keep, [True, True, True, True, False, True])
+
+    dip = np.ones((3, 10, 2), dtype=int)
+    dip[0, 0] = [0, 0]  # one REF homozygote, nine ALT homozygotes: dropped
+    dip[1, :2, 0] = 0  # two heterozygotes (carry REF and ALT): kept
+    dip[2, 0] = [0, 1]  # one heterozygote, one REF homozygote: kept
+    dip[2, 1] = [0, 0]
+    keep, _ = ld.filter_variants_min_samples(dip, 2, 0.1)
+    np.testing.assert_array_equal(keep, [False, True, True])
+
+
 def test_unsorted_vcf_exits(tmp_path):
     """T-LD-4 (B19)."""
     from conftest import run_script

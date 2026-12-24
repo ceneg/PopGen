@@ -52,7 +52,13 @@ from typing import NamedTuple
 import numpy as np
 import psutil
 
-from popgen.cli import add_out_argument, fraction, positive_float, positive_int
+from popgen.cli import (
+    add_keep_filtered_argument,
+    add_out_argument,
+    fraction,
+    positive_float,
+    positive_int,
+)
 from popgen.external import find_phi, phi_version
 from popgen.genotypes import contig_rows, haploid_alleles
 from popgen.io import atomic_write, ensure_output_dirs, read_vcf, safe_name
@@ -473,6 +479,7 @@ def main() -> None:
     ap = argparse.ArgumentParser(description="PhiPack recombination tests, per contig.")
     ap.add_argument("--vcf", required=True, help="Input VCF (haploid, biallelic)")
     add_out_argument(ap)
+    add_keep_filtered_argument(ap)
     ap.add_argument("--subset", type=fraction, default=1.0,
                     help="Keep every n-th SNP per contig, n = ceil(1/subset) "
                          "(default: all; only for a contig too large for RAM); "
@@ -505,8 +512,10 @@ def main() -> None:
     log.info(f"Using {phi} (PhiPack version: {phi_version(phi) or 'unknown'})")
 
     paths = ensure_output_dirs(args.out)
-    samples, gt, cs = read_vcf(args.vcf, fields=["samples", "calldata/GT",
-                                                 "variants/CHROM", "variants/POS"])
+    samples, gt, cs = read_vcf(
+        args.vcf, fields=["samples", "calldata/GT", "variants/CHROM", "variants/POS"],
+        keep_filtered=args.keep_filtered,
+    )
     h = haploid_alleles(gt, "error")
     chrom, pos = cs["variants/CHROM"], cs["variants/POS"]
     if (h < 0).any():

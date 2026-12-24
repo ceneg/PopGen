@@ -110,7 +110,10 @@ and the metadata is a tab-separated file with a `strain` column. Every script
 analyses SNPs only: indels, MNPs, `*` and symbolic alleles and records with
 `ALT = .` are dropped when the VCF is read (one warning gives their number),
 before the check for multi-allelic sites (which also refuses a multi-allelic
-site split into several records at one position).
+site split into several records at one position). Records that failed a VCF
+filter (FILTER neither `PASS` nor `.`, e.g. `LowQual`) are dropped first,
+with one warning that counts them; every script's `--keep-filtered` keeps
+them.
 
 **Output location.** `--out DIR/NAME` writes the tables to
 `DIR/results/NAME.*` and the figures to `DIR/results/png/` and
@@ -150,6 +153,12 @@ the UPGMA tree (`PREFIX.upgma.nwk` and a dendrogram). The tree is written first
 and does not depend on DAPC: with fewer than 4 genetically distinct samples
 DAPC is skipped with a warning (no `PREFIX.dapc.*` files).
 
+DAPC clusters the samples with k-means on the leading PCs, with the number of
+clusters k (2 to 10) chosen by BIC; the log names the chosen k and the
+cluster sizes. With k = 2 there is a single discriminant axis: the DAPC table
+has one column (`DAPC1`) and the DAPC figures are strip plots (with
+per-group densities in the `.annotated` figures) instead of scatter plots.
+
 ### network.py
 
 ```bash
@@ -175,8 +184,10 @@ a value are drawn in grey as "unknown".
 python scripts/ld_decay.py --vcf VCF --out PREFIX [--window BP] [--bin-size BP] [--min-samples N] [--subset FRACTION]
 ```
 
-Defaults: 10,000 bp window, 100 bp bins, at least 2 samples with the alternate
-allele, all variants. Writes binned mean r² (`PREFIX.ld_decay.tsv`: bin centre
+Defaults: 10,000 bp window, 100 bp bins, at least 2 samples carrying the minor
+allele (`--min-samples`: the smaller of the number of called samples with the
+ALT allele and with the REF allele, so singletons of either allele are
+dropped), all variants. Writes binned mean r² (`PREFIX.ld_decay.tsv`: bin centre
 `dist`, mean `r2` and the number of SNP pairs `n_pairs`) and the decay plot;
 the half-decay distance (where the LOWESS curve falls to half of its own
 maximum) is logged.

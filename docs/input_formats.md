@@ -7,6 +7,12 @@ Small examples of every format are in [`examples/data/`](../examples/data/)
 
 * VCF 4.x, plain text (`.vcf`) or gzip-compressed (`.vcf.gz`), as read by
   scikit-allel.
+* **FILTER.** Only records with FILTER `PASS` or `.` (no filter applied) are
+  analysed. Records that failed a filter (any other value, e.g. `LowQual` or
+  `q10;LowQual`, whether or not it is declared in a `##FILTER` header line)
+  are dropped when the VCF is read, before the SNP filter below, with one
+  warning that counts them by FILTER value. `--keep-filtered` (every script)
+  keeps them. A VCF with no PASS or `.` record stops with an error.
 * **SNPs only.** Records that are not SNPs (indels, MNPs and other multi-base
   variants, `*` and symbolic alleles such as `<DEL>`, and records without an
   ALT allele, `ALT = .`) are dropped when the VCF is read, with one warning

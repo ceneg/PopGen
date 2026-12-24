@@ -16,7 +16,7 @@ import seaborn as sns
 from scipy.cluster.hierarchy import linkage
 from scipy.spatial.distance import squareform
 
-from popgen.cli import add_out_argument
+from popgen.cli import add_keep_filtered_argument, add_out_argument
 from popgen.genotypes import (
     alt_allele_counts,
     distance_matrices,
@@ -103,11 +103,13 @@ def main() -> None:
     parser.add_argument("--vcf", required=True, help="Input VCF file")
     parser.add_argument("--meta", required=True, help="Metadata file")
     add_out_argument(parser)
+    add_keep_filtered_argument(parser)
     args = parser.parse_args()
     setup_logging("diversity", args)
 
     paths = ensure_output_dirs(args.out)
-    samples, gt, _ = read_vcf(args.vcf, fields=["samples", "calldata/GT"])
+    samples, gt, _ = read_vcf(args.vcf, fields=["samples", "calldata/GT"],
+                              keep_filtered=args.keep_filtered)
     if len(samples) < 2:
         die("diversity needs at least 2 samples.")
     meta = load_metadata(args.meta, samples)

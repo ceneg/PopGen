@@ -1,8 +1,10 @@
 """Input and output: VCF and metadata reading, output paths, file names and
 atomic writes."""
 
+import gzip
 import logging
 import re
+from collections import Counter
 from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
@@ -80,6 +82,19 @@ def drop_non_snps(callset: dict) -> dict:
     no_alt = np.asarray(callset["variants/numalt"]) == 0
     n_no_alt = int(np.sum(no_alt & ~keep))
     n_non_snp = int(np.sum(~keep)) - n_no_alt
+    filtered = _subset_records(callset, keep)
+    log.warning(f"Warning: dropped {_records(n_non_snp, 'non-SNP ')} "
+                f"(indels/MNPs/*) and {_records(n_no_alt)} with no ALT; "
+                f"{int(keep.sum())} of {_records(n_variants)} kept.")
+    return filtered
+
+
+def _subset_records(callset: dict, keep: np.ndarray) -> dict:
+    """
+    A new callset with every ``variants/*`` and ``calldata/*`` array filtered
+    along its first (variant) axis by the boolean mask ``keep``.
+    """
+    n_variants = keep.shape[0]
     filtered = {}
     for key, value in callset.items():
         if (key.startswith(("variants/", "calldata/"))
@@ -87,10 +102,69 @@ def drop_non_snps(callset: dict) -> dict:
                 and value.shape[0] == n_variants):
             value = value[keep]
         filtered[key] = value
-    log.warning(f"Warning: dropped {_records(n_non_snp, 'non-SNP ')} "
-                f"(indels/MNPs/*) and {_records(n_no_alt)} with no ALT; "
-                f"{int(keep.sum())} of {_records(n_variants)} kept.")
     return filtered
+
+
+def read_filter_column(vcf_file: str | Path) -> np.ndarray:
+    """
+    The raw FILTER value (column 7) of every data record, in file order, as
+    an array of ``str``.
+
+    scikit-allel cannot be used for this: it reports ``FILTER = .`` and a
+    failed filter alike (``variants/FILTER_PASS`` False), and has a
+    ``variants/FILTER_<name>`` field only for filters declared in a
+    ``##FILTER`` header line. The file is streamed (plain or gzip/BGZF), only
+    the first seven fields of each line are split, and lines that are blank
+    are skipped, as scikit-allel skips them.
+    """
+    with open(vcf_file, "rb") as f:
+        gzipped = f.read(2) == b"\x1f\x8b"
+    opener = gzip.open if gzipped else open
+    values = []
+    with opener(vcf_file, "rb") as f:
+        for line in f:
+            if line.startswith(b"#") or not line.strip():
+                continue
+            fields = line.split(b"\t", 7)
+            values.append(fields[6].strip().decode() if len(fields) > 6 else "")
+    return np.array(values, dtype=str)
+
+
+def drop_filtered(callset: dict, filters: np.ndarray, keep_filtered: bool = False,
+                  ) -> dict:
+    """
+    Keep only records whose FILTER is ``PASS`` or ``.`` (no filter applied);
+    records that failed a filter (e.g. ``LowQual``, ``q10;LowQual``) are
+    dropped with one warning that counts them by FILTER value.
+
+    Args:
+        callset: scikit-allel callset (all records of the VCF, in file order).
+        filters: Raw FILTER values from ``read_filter_column``, one per record.
+        keep_filtered: Keep every record (only log how many failed a filter).
+
+    Returns:
+        dict: The filtered callset; the same dict if nothing is dropped.
+    """
+    keep = np.isin(filters, ["PASS", "."])
+    n_failed = int(np.sum(~keep))
+    if n_failed == 0:
+        return callset
+    counts = Counter(filters[~keep].tolist())
+    top = ", ".join(f"{name}: {n}" for name, n in counts.most_common(5))
+    more = ", ..." if len(counts) > 5 else ""
+    if keep_filtered:
+        log.warning(f"Warning: keeping {_records(n_failed)} that failed a VCF "
+                    f"FILTER ({top}{more}), as --keep-filtered was given.")
+        return callset
+    log.warning(f"Warning: dropped {_records(n_failed)} that failed a VCF FILTER "
+                f"({top}{more}); {int(keep.sum())} of {_records(len(keep))} with "
+                "FILTER PASS or '.' kept (use --keep-filtered to keep them all).")
+    return _subset_records(callset, keep)
+
+
+def _n_records(callset: dict) -> int:
+    """Number of records in a callset (0 if no ``variants/*`` field was read)."""
+    return next((len(v) for k, v in callset.items() if k.startswith("variants/")), 0)
 
 
 def _records(n: int, kind: str = "") -> str:
@@ -98,11 +172,14 @@ def _records(n: int, kind: str = "") -> str:
     return f"{n} {kind}record{'' if n == 1 else 's'}"
 
 
-def read_vcf(vcf_file: str | Path, fields="*", require_gt: bool = True) -> tuple:
+def read_vcf(vcf_file: str | Path, fields="*", require_gt: bool = True,
+             keep_filtered: bool = False) -> tuple:
     """
     Read a VCF with scikit-allel; exit on unreadable or multi-allelic input.
-    Non-SNP records (indels, MNPs, ``*`` alleles, ``ALT = .``) are dropped
-    with one warning (``drop_non_snps``).
+    Records whose FILTER is neither ``PASS`` nor ``.`` are dropped with one
+    warning (``drop_filtered``), unless ``keep_filtered``; then non-SNP
+    records (indels, MNPs, ``*`` alleles, ``ALT = .``) are dropped with one
+    warning (``drop_non_snps``).
 
     Args:
         vcf_file: VCF path (plain or gzip-compressed).
@@ -112,6 +189,8 @@ def read_vcf(vcf_file: str | Path, fields="*", require_gt: bool = True) -> tuple
             sites are always detected).
         require_gt: Exit if the VCF has no samples, or if genotypes were
             requested (``calldata/GT``) and the VCF has none.
+        keep_filtered: Keep records that failed a FILTER (the
+            ``--keep-filtered`` option of the scripts).
 
     Returns:
         tuple: (samples, ``allel.GenotypeArray`` or None, callset dict).
@@ -142,7 +221,20 @@ def read_vcf(vcf_file: str | Path, fields="*", require_gt: bool = True) -> tuple
     if callset is None:
         die("VCF file seems empty or invalid.")
 
-    # SNP filter first: a multi-allelic indel is dropped, a multi-allelic SNP
+    # FILTER first, so the later counts and checks see only the records used
+    # (a failed duplicate of a PASS record is no duplicate)
+    n_records = _n_records(callset)
+    if n_records:
+        filters = read_filter_column(vcf_file)
+        if len(filters) != n_records:
+            die(f"could not read the FILTER column of {vcf_file}: "
+                f"{len(filters)} values for {_records(n_records)}.")
+        callset = drop_filtered(callset, filters, keep_filtered)
+        if not _n_records(callset):
+            die(f"{vcf_file} has no record with FILTER PASS or '.' "
+                f"({_records(n_records)} read); use --keep-filtered to analyse "
+                "them anyway.")
+    # SNP filter next: a multi-allelic indel is dropped, a multi-allelic SNP
     # still exits
     n_records = len(callset.get("variants/is_snp", []))
     callset = drop_non_snps(callset)
