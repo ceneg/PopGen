@@ -275,7 +275,7 @@ def main() -> None:
         "--distances",
         type=positive_float,
         default=1.0,
-        help="Spring-layout optimal node distance (networkx k)",
+        help="Spring-layout optimal node distance (networkx k) (default: 1.0)",
     )
     parser.add_argument(
         "--diameter",

@@ -115,18 +115,23 @@ def read_filter_column(vcf_file: str | Path) -> np.ndarray:
     ``variants/FILTER_<name>`` field only for filters declared in a
     ``##FILTER`` header line. The file is streamed (plain or gzip/BGZF), only
     the first seven fields of each line are split, and lines that are blank
-    are skipped, as scikit-allel skips them.
+    are skipped, as scikit-allel skips them. A data line with fewer than the
+    eight fixed VCF fields is an error (it is truncated, not filtered).
     """
     with open(vcf_file, "rb") as f:
         gzipped = f.read(2) == b"\x1f\x8b"
     opener = gzip.open if gzipped else open
     values = []
     with opener(vcf_file, "rb") as f:
-        for line in f:
+        for line_no, line in enumerate(f, 1):
             if line.startswith(b"#") or not line.strip():
                 continue
             fields = line.split(b"\t", 7)
-            values.append(fields[6].strip().decode() if len(fields) > 6 else "")
+            if len(fields) < 8:
+                die(f"{vcf_file}: data line {line_no} has {len(fields)} "
+                    "tab-separated fields, expected at least 8 (truncated "
+                    "record?).")
+            values.append(fields[6].strip().decode())
     return np.array(values, dtype=str)
 
 
@@ -220,6 +225,16 @@ def read_vcf(vcf_file: str | Path, fields="*", require_gt: bool = True,
 
     if callset is None:
         die("VCF file seems empty or invalid.")
+    # scikit-allel reads an unparsable POS (e.g. 'XX') as 0, with only a
+    # warning; VCF positions are 1-based
+    if "variants/POS" in callset:
+        bad = np.flatnonzero(np.asarray(callset["variants/POS"]) < 1)
+        if len(bad):
+            chrom = callset.get("variants/CHROM")
+            where = [f"{chrom[i]} record {i + 1}" if chrom is not None
+                     else f"record {i + 1}" for i in bad]
+            die(f"{vcf_file} has {_records(len(bad))} with a non-positive or "
+                f"unparsable POS: {_first(where)}.")
 
     # FILTER first, so the later counts and checks see only the records used
     # (a failed duplicate of a PASS record is no duplicate)

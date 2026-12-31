@@ -436,10 +436,11 @@ def main() -> None:
     add_keep_filtered_argument(parser)
     parser.add_argument(
         "--window", type=positive_int, default=10000,
-        help="Max distance (bp) for LD calculation",
+        help="Max distance (bp) for LD calculation (default: 10000)",
     )
     parser.add_argument(
-        "--bin-size", type=positive_int, default=100, help="Bin size (bp) for plotting"
+        "--bin-size", type=positive_int, default=100,
+        help="Bin size (bp) for plotting; at most --window (default: 100)",
     )
     parser.add_argument(
         "--min-samples", type=non_negative_int, default=2,
@@ -452,9 +453,12 @@ def main() -> None:
         type=fraction,
         default=1.0,
         help="Fraction (0-1] of variants to keep, drawn at random (seed 42); "
-        "unlike recombination.py --subset, which keeps every n-th SNP",
+        "unlike recombination.py --subset, which keeps every n-th SNP "
+        "(default: 1.0, all variants)",
     )
     args = parser.parse_args()
+    if args.bin_size > args.window:
+        parser.error("--bin-size must be <= --window")
     setup_logging("ld_decay", args)
 
     paths = ensure_output_dirs(args.out)

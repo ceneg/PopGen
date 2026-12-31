@@ -485,7 +485,7 @@ def main() -> None:
                          "(default: all; only for a contig too large for RAM); "
                          "unlike ld_decay.py --subset, which draws SNPs at random")
     ap.add_argument("--jobs", type=positive_int, default=8,
-                    help="Contigs run in parallel (at most)")
+                    help="Contigs run in parallel (at most) (default: 8)")
     ap.add_argument("--max-ram", type=positive_float, default=None,
                     help="GB that running Phi processes may use together "
                          "(default: 80%% of the memory available at start)")

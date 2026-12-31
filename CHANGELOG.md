@@ -4,6 +4,18 @@
 
 Results of the example data are unchanged.
 
+* Input hardening: `selection.py` reads a reference FASTA that starts with a
+  UTF-8 byte-order mark (before: its first contig was silently dropped) and
+  exits if the first non-blank line does not start with `>`; every script
+  exits with the file and line number on a truncated VCF data line (fewer
+  than 8 fields; before: counted as a FILTER failure, or kept as an
+  all-missing site with `--keep-filtered`) and on a non-positive or
+  unparsable POS (before: silently read as 0).
+* `ld_decay.py`: `--bin-size` larger than `--window` is rejected (before: an
+  empty result with exit status 0).
+* `--help` states the defaults of `network.py --distances`, `ld_decay.py
+  --window`, `--bin-size` and `--subset`, and `recombination.py --jobs`.
+
 * `structure.py` **(results change for unstructured samples)**: DAPC also
   scores k = 1 (one cluster at the global mean, the same Gaussian-mixture
   BIC with penalty (d + 1) log n) and chooses it when its BIC is at most that

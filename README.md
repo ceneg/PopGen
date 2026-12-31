@@ -213,8 +213,9 @@ written to `PREFIX.ld_decay.summary.tsv` (one row: `half_decay_bp`,
 estimated, `inf` for an upper bound beyond the window). The interval is a
 block bootstrap over genomic blocks (200 replicates, fixed seed, so it is
 reproducible; see [docs/methods.md](docs/methods.md)). It adds about 0.4 s
-with the default 100 bins and grows with the number of bins
-(`--window` / `--bin-size`).
+with the defaults (`--window 10000` / `--bin-size 100`, i.e. 100 bins) and
+grows with the number of bins (`--window` / `--bin-size`); `--bin-size` must
+not exceed `--window`.
 
 The pairwise r² of a window are computed in blocks of variants as BLAS matrix
 products (7.8–22× faster than one variant pair at a time, with bit-identical

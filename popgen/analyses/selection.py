@@ -83,10 +83,18 @@ def load_reference_genome(fasta_path: str) -> dict[str, str]:
     removes soft-masking, whose lowercase codons are not in the codon table.
     """
     log.info(f"Loading reference genome from: {fasta_path}")
+    # utf-8-sig: a UTF-8 byte-order mark would hide the first '>' header, and
+    # Biopython would skip the whole first contig as a leading comment
     try:
-        ref_genome = {
-            rec.id: str(rec.seq).upper() for rec in SeqIO.parse(fasta_path, "fasta")
-        }
+        with open(fasta_path, encoding="utf-8-sig") as fh:
+            first = next((line for line in fh if line.strip()), "")
+        if first and not first.lstrip().startswith(">"):
+            die(f"{fasta_path} is not a FASTA file: its first non-blank line "
+                f"does not start with '>' ({first.strip()[:40]!r}).")
+        with open(fasta_path, encoding="utf-8-sig") as fh:
+            ref_genome = {
+                rec.id: str(rec.seq).upper() for rec in SeqIO.parse(fh, "fasta")
+            }
     except Exception as e:
         die(f"could not load the reference genome: {e}")
     if not ref_genome:
